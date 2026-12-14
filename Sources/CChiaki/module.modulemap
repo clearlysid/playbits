@@ -1,0 +1,4 @@
+module CChiaki {
+    header "include/cchiaki_umbrella.h"
+    export *
+}

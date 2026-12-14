@@ -1,0 +1,21 @@
+# SwiftPM & Xcode build outputs
+.build/
+.build-ios/
+.swiftpm/
+Playbits.app/
+Playbits.xcodeproj/
+*.xcresult
+*.xcuserstate
+DerivedData/
+
+# Third-party native C/C++ builds (fetched via scripts/setup-deps.sh)
+ThirdParty/
+
+# Personal credentials / local seed data (never commit)
+SeedData/
+*auth.json
+playstation.json
+.xbox.tokens.json
+
+# macOS clutter
+.DS_Store
