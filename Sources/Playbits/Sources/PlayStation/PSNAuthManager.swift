@@ -1,7 +1,7 @@
 import CChiaki
 import Foundation
 
-public struct PSNAuthTokens: Codable, Sendable {
+public struct PSNAuthTokens: Codable, Equatable, Sendable {
     public var accessToken: String
     public var refreshToken: String
     public var expiresAt: Date
@@ -13,12 +13,66 @@ public struct PSNAuthTokens: Codable, Sendable {
     }
 }
 
+public struct PSNAccount: Identifiable, Codable, Equatable, Sendable {
+    public var id: String { psnAccountIdBase64 }
+    public var psnAccountIdBase64: String
+    public var onlineId: String?
+    public var label: String?
+    public var accessToken: String
+    public var refreshToken: String
+    public var expiresAt: Date
+    public var clientDuid: String
+
+    public init(
+        psnAccountIdBase64: String,
+        onlineId: String? = nil,
+        label: String? = nil,
+        accessToken: String,
+        refreshToken: String,
+        expiresAt: Date,
+        clientDuid: String
+    ) {
+        self.psnAccountIdBase64 = psnAccountIdBase64
+        self.onlineId = onlineId
+        self.label = label
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
+        self.expiresAt = expiresAt
+        self.clientDuid = clientDuid
+    }
+
+    public var displayName: String {
+        if let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
+        if let onlineId = onlineId?.trimmingCharacters(in: .whitespacesAndNewlines), !onlineId.isEmpty {
+            return onlineId
+        }
+        return psnAccountIdBase64
+    }
+
+    public var isExpired: Bool {
+        Date().addingTimeInterval(120) >= expiresAt
+    }
+
+    public var tokens: PSNAuthTokens {
+        PSNAuthTokens(
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            expiresAt: expiresAt,
+            psnAccountIdBase64: psnAccountIdBase64,
+            clientDuid: clientDuid
+        )
+    }
+}
+
 enum PSNAuthError: LocalizedError {
     case invalidRedirectURL
     case missingCode
     case httpError(Int, String)
     case decodingError(String)
     case notSignedIn
+    case accountNotSignedIn(String)
 
     var errorDescription: String? {
         switch self {
@@ -27,11 +81,13 @@ enum PSNAuthError: LocalizedError {
         case .httpError(let code, let body): return "PSN OAuth HTTP \(code): \(body)"
         case .decodingError(let msg): return "PSN OAuth decode error: \(msg)"
         case .notSignedIn: return "Not signed in to PlayStation Network."
+        case .accountNotSignedIn: return "The PSN account that owns this console is not signed in."
         }
     }
 }
 
-/// Handles Sony PSN OAuth2 login, token refresh, and 8-byte base64 Account ID resolution.
+/// Handles multi-account Sony PSN OAuth2 login, per-account token refresh, and 8-byte base64 Account ID resolution.
+/// Persists accounts in `psn_accounts.json` keyed by `psnAccountIdBase64` with automatic migration from `psn_auth.json`.
 final class PSNAuthManager: @unchecked Sendable {
     static let clientId = "ba495a24-818c-472b-b12d-ff231c1b5745"
     static let clientSecret = "mvaiZkRsAsI1IBkY"
@@ -39,32 +95,116 @@ final class PSNAuthManager: @unchecked Sendable {
     static let scopes = "psn:clientapp referenceDataService:countryConfig.read pushNotification:webSocket.desktop.connect sessionManager:remotePlaySession.system.update"
     static let tokenURL = "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/token"
 
-    private let fileURL: URL
+    private let accountsFileURL: URL
+    private let legacyFileURL: URL
+    private let lock = NSLock()
     private let session = URLSession.shared
 
-    init() {
-        self.fileURL = PlaybitsStorage.fileURL("psn_auth.json")
+    init(
+        accountsFileURL: URL = PlaybitsStorage.fileURL("psn_accounts.json"),
+        legacyFileURL: URL = PlaybitsStorage.fileURL("psn_auth.json")
+    ) {
+        self.accountsFileURL = accountsFileURL
+        self.legacyFileURL = legacyFileURL
+        lock.lock()
+        migrateLegacyFileIfNeededLocked()
+        lock.unlock()
     }
 
-    var isSignedIn: Bool {
-        loadTokens() != nil
-    }
-
-    func loadTokens() -> PSNAuthTokens? {
-        guard let data = try? Data(contentsOf: fileURL),
-              let tokens = try? JSONDecoder().decode(PSNAuthTokens.self, from: data)
-        else { return nil }
-        return tokens
-    }
-
-    func saveTokens(_ tokens: PSNAuthTokens) {
-        if let data = try? PlaybitsStorage.prettyEncoder.encode(tokens) {
-            try? data.write(to: fileURL, options: .atomic)
+    var accounts: [PSNAccount] {
+        lock.lock()
+        defer { lock.unlock() }
+        let map = loadAccountsMapLocked()
+        return map.values.sorted { lhs, rhs in
+            let cmp = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+            if cmp != .orderedSame {
+                return cmp == .orderedAscending
+            }
+            return lhs.psnAccountIdBase64 < rhs.psnAccountIdBase64
         }
     }
 
-    func signOut() {
-        try? FileManager.default.removeItem(at: fileURL)
+    var isSignedIn: Bool {
+        !accounts.isEmpty
+    }
+
+    func account(forAccountId accountId: String) -> PSNAccount? {
+        guard !accountId.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return loadAccountsMapLocked()[accountId]
+    }
+
+    func addOrUpdateAccount(_ account: PSNAccount) {
+        lock.lock()
+        defer { lock.unlock() }
+        var map = loadAccountsMapLocked()
+        var merged = account
+        if let existing = map[account.psnAccountIdBase64] {
+            if merged.onlineId == nil || merged.onlineId?.isEmpty == true {
+                merged.onlineId = existing.onlineId
+            }
+            if merged.label == nil || merged.label?.isEmpty == true {
+                merged.label = existing.label
+            }
+        }
+        map[merged.psnAccountIdBase64] = merged
+        saveAccountsMapLocked(map)
+    }
+
+    func removeAccount(accountId: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        var map = loadAccountsMapLocked()
+        map.removeValue(forKey: accountId)
+        saveAccountsMapLocked(map)
+    }
+
+    func signOutAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        saveAccountsMapLocked([:])
+    }
+
+    private func migrateLegacyFileIfNeededLocked() {
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: accountsFileURL.path),
+              fm.fileExists(atPath: legacyFileURL.path),
+              let data = try? Data(contentsOf: legacyFileURL),
+              let legacy = try? JSONDecoder().decode(PSNAuthTokens.self, from: data),
+              !legacy.psnAccountIdBase64.isEmpty
+        else { return }
+
+        let migrated = PSNAccount(
+            psnAccountIdBase64: legacy.psnAccountIdBase64,
+            onlineId: nil,
+            label: nil,
+            accessToken: legacy.accessToken,
+            refreshToken: legacy.refreshToken,
+            expiresAt: legacy.expiresAt,
+            clientDuid: legacy.clientDuid
+        )
+        saveAccountsMapLocked([migrated.psnAccountIdBase64: migrated])
+    }
+
+    private func loadAccountsMapLocked() -> [String: PSNAccount] {
+        migrateLegacyFileIfNeededLocked()
+        guard let data = try? Data(contentsOf: accountsFileURL) else {
+            return [:]
+        }
+        if let dict = try? JSONDecoder().decode([String: PSNAccount].self, from: data) {
+            return dict
+        }
+        if let array = try? JSONDecoder().decode([PSNAccount].self, from: data) {
+            return Dictionary(uniqueKeysWithValues: array.map { ($0.psnAccountIdBase64, $0) })
+        }
+        return [:]
+    }
+
+    private func saveAccountsMapLocked(_ map: [String: PSNAccount]) {
+        if let data = try? PlaybitsStorage.prettyEncoder.encode(map) {
+            try? data.write(to: accountsFileURL, options: .atomic)
+        }
     }
 
     func generateClientDuid() -> String {
@@ -98,7 +238,7 @@ final class PSNAuthManager: @unchecked Sendable {
         return comps.url!
     }
 
-    func exchangeRedirectURL(_ redirectURLString: String, clientDuid: String) async throws -> PSNAuthTokens {
+    func exchangeRedirectURL(_ redirectURLString: String, clientDuid: String) async throws -> PSNAccount {
         guard let url = URL(string: redirectURLString.trimmingCharacters(in: .whitespacesAndNewlines)),
               let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let code = comps.queryItems?.first(where: { $0.name == "code" })?.value,
@@ -110,7 +250,7 @@ final class PSNAuthManager: @unchecked Sendable {
         return try await exchangeAuthorizationCode(code, clientDuid: clientDuid)
     }
 
-    func exchangeAuthorizationCode(_ code: String, clientDuid: String) async throws -> PSNAuthTokens {
+    func exchangeAuthorizationCode(_ code: String, clientDuid: String) async throws -> PSNAccount {
         let body = formEncode([
             "grant_type": "authorization_code",
             "code": code,
@@ -118,25 +258,27 @@ final class PSNAuthManager: @unchecked Sendable {
             "redirect_uri": Self.redirectURI,
         ])
         let tokenResponse = try await postToken(body: body)
-        let accountIdBase64 = try await fetchAccountIdBase64(accessToken: tokenResponse.accessToken)
+        let info = try await fetchAccountInfo(accessToken: tokenResponse.accessToken)
 
-        let tokens = PSNAuthTokens(
+        let account = PSNAccount(
+            psnAccountIdBase64: info.accountIdBase64,
+            onlineId: info.onlineId,
+            label: nil,
             accessToken: tokenResponse.accessToken,
             refreshToken: tokenResponse.refreshToken,
             expiresAt: Date().addingTimeInterval(TimeInterval(tokenResponse.expiresIn)),
-            psnAccountIdBase64: accountIdBase64,
             clientDuid: clientDuid
         )
-        saveTokens(tokens)
-        return tokens
+        addOrUpdateAccount(account)
+        return account
     }
 
-    func getValidTokens() async throws -> PSNAuthTokens {
-        guard let current = loadTokens() else {
-            throw PSNAuthError.notSignedIn
+    func getValidTokens(forAccountId accountId: String) async throws -> PSNAuthTokens {
+        guard let current = account(forAccountId: accountId) else {
+            throw PSNAuthError.accountNotSignedIn(accountId)
         }
         if !current.isExpired {
-            return current
+            return current.tokens
         }
 
         let body = formEncode([
@@ -146,15 +288,23 @@ final class PSNAuthManager: @unchecked Sendable {
             "redirect_uri": Self.redirectURI,
         ])
         let refreshed = try await postToken(body: body)
-        let updated = PSNAuthTokens(
+        var resolvedOnlineId = current.onlineId
+        if resolvedOnlineId == nil || resolvedOnlineId?.isEmpty == true {
+            if let info = try? await fetchAccountInfo(accessToken: refreshed.accessToken) {
+                resolvedOnlineId = info.onlineId
+            }
+        }
+        let updated = PSNAccount(
+            psnAccountIdBase64: current.psnAccountIdBase64,
+            onlineId: resolvedOnlineId,
+            label: current.label,
             accessToken: refreshed.accessToken,
             refreshToken: refreshed.refreshToken.isEmpty ? current.refreshToken : refreshed.refreshToken,
             expiresAt: Date().addingTimeInterval(TimeInterval(refreshed.expiresIn)),
-            psnAccountIdBase64: current.psnAccountIdBase64,
             clientDuid: current.clientDuid
         )
-        saveTokens(updated)
-        return updated
+        addOrUpdateAccount(updated)
+        return updated.tokens
     }
 
     private struct TokenDTO: Decodable {
@@ -189,7 +339,12 @@ final class PSNAuthManager: @unchecked Sendable {
         return try JSONDecoder().decode(TokenDTO.self, from: data)
     }
 
-    private func fetchAccountIdBase64(accessToken: String) async throws -> String {
+    private struct AccountInfo {
+        let accountIdBase64: String
+        let onlineId: String?
+    }
+
+    private func fetchAccountInfo(accessToken: String) async throws -> AccountInfo {
         var req = URLRequest(url: URL(string: "\(Self.tokenURL)/\(accessToken)")!)
         req.httpMethod = "GET"
         req.setValue(basicAuthHeader(), forHTTPHeaderField: "Authorization")
@@ -207,9 +362,16 @@ final class PSNAuthManager: @unchecked Sendable {
             throw PSNAuthError.decodingError("Missing user_id in PSN token info")
         }
 
+        let onlineId = (json["online_id"] as? String)
+            ?? (json["onlineId"] as? String)
+            ?? (json["online_id_str"] as? String)
+
         var le = userId.littleEndian
         let bytes = withUnsafeBytes(of: &le) { Data($0) }
-        return bytes.base64EncodedString()
+        return AccountInfo(
+            accountIdBase64: bytes.base64EncodedString(),
+            onlineId: onlineId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
     }
 
     private func formEncode(_ params: [String: String]) -> String {

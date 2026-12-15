@@ -16,6 +16,7 @@ final class XboxWebRTCSession: NSObject, StreamSession {
     var onStatsUpdate: ((StreamStats) -> Void)?
     var onRumble: ((RumbleEvent) -> Void)?
 
+    private let serverId: String
     private let signaling: XboxSignalingClient
     private let workQueue = DispatchQueue(label: "com.playbits.xbox.session", qos: .userInteractive)
 
@@ -57,20 +58,25 @@ final class XboxWebRTCSession: NSObject, StreamSession {
     private var lastFpsSample = CACurrentMediaTime()
     private var measuredFps: Double = 0
 
-    init(console: StreamConsole, signaling: XboxSignalingClient) {
+    init(console: StreamConsole, serverId: String? = nil, signaling: XboxSignalingClient) {
         self.console = console
+        self.serverId = serverId ?? console.id
         self.signaling = signaling
         super.init()
     }
 
     func start() {
         isStopped = false
+        guard !signaling.accountId.isEmpty, signaling.auth.account(forAccountId: signaling.accountId) != nil else {
+            emitState(.failed("Sign in to the Xbox account that owns \(console.name)"))
+            return
+        }
         emitState(.connecting("Requesting Xbox session…"))
 
         connectTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let startResponse = try await self.signaling.startHomeSession(serverId: self.console.id)
+                let startResponse = try await self.signaling.startHomeSession(serverId: self.serverId)
                 self.sessionPath = startResponse.sessionPath
                 self.emitState(.connecting("Waking console & provisioning…"))
 

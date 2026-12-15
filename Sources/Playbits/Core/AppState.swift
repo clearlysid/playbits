@@ -24,6 +24,10 @@ final class AppState: ObservableObject {
     @Published var isPSNSignedIn = false
     @Published var isXboxSignedIn = false
     @Published var isGFNSignedIn = false
+    @Published var psnAccounts: [PSNAccount] = []
+    @Published var xboxAccounts: [XboxAccount] = []
+    @Published var gfnAccounts: [GFNAccount] = []
+    @Published var selectedGFNAccountId: String? = nil
 
     let controllerManager = ControllerManager()
     let keyboardMouseManager = KeyboardMouseInputManager()
@@ -38,9 +42,7 @@ final class AppState: ObservableObject {
     private var backgroundRefreshTask: Task<Void, Never>?
 
     init() {
-        isPSNSignedIn = playStationSource.psnAuth.isSignedIn
-        isXboxSignedIn = xboxSource.auth.isSignedIn
-        isGFNSignedIn = gfnSource.auth.isSignedIn
+        syncAccountState()
         controllerManager.keyboardMouse = keyboardMouseManager
         keyboardMouseManager.onEscapePressed = { [weak self] in
             Task { @MainActor in
@@ -113,11 +115,27 @@ final class AppState: ObservableObject {
         if discovered.isEmpty, let firstError {
             errorMessage = firstError
         }
+        syncAccountState()
         isLoadingConsoles = false
+    }
+
+    private func syncAccountState() {
+        psnAccounts = playStationSource.psnAuth.accounts
+        xboxAccounts = xboxSource.auth.accounts
+        gfnAccounts = gfnSource.auth.accounts
+        isPSNSignedIn = !psnAccounts.isEmpty
+        isXboxSignedIn = !xboxAccounts.isEmpty
+        isGFNSignedIn = !gfnAccounts.isEmpty
+        if let selected = selectedGFNAccountId, !gfnAccounts.contains(where: { $0.accountId == selected }) {
+            selectedGFNAccountId = gfnAccounts.first?.accountId
+        } else if selectedGFNAccountId == nil {
+            selectedGFNAccountId = gfnAccounts.first?.accountId
+        }
     }
 
     func connect(to console: StreamConsole) {
         if console.platform == .geforceNow {
+            selectedGFNAccountId = console.accountId ?? gfnAccounts.first?.accountId
             showGFNGamePicker = true
             return
         }
@@ -131,8 +149,9 @@ final class AppState: ObservableObject {
         startSession(session, for: console)
     }
 
-    func launchGFNGame(_ game: GFNGame) {
-        let session = gfnSource.createSession(forGame: game)
+    func launchGFNGame(_ game: GFNGame, accountId: String? = nil) {
+        let resolvedAccountId = accountId ?? selectedGFNAccountId ?? gfnAccounts.first?.accountId ?? ""
+        let session = gfnSource.createSession(forGame: game, accountId: resolvedAccountId)
         startSession(session, for: session.console)
     }
 
@@ -211,13 +230,19 @@ final class AppState: ObservableObject {
 
     func pollXboxDeviceCodeAuth(_ prompt: XboxDeviceCodePrompt) async throws {
         _ = try await xboxSource.auth.pollDeviceCodeAuth(prompt)
-        isXboxSignedIn = true
+        syncAccountState()
         await refreshConsoles()
     }
 
-    func signOutXbox() async {
-        xboxSource.auth.signOut()
-        isXboxSignedIn = false
+    func signOutXbox(accountId: String) async {
+        xboxSource.auth.removeAccount(accountId: accountId)
+        syncAccountState()
+        await refreshConsoles()
+    }
+
+    func signOutAllXbox() async {
+        xboxSource.auth.signOutAll()
+        syncAccountState()
         await refreshConsoles()
     }
 
@@ -226,14 +251,21 @@ final class AppState: ObservableObject {
     }
 
     func pollGFNDeviceAuth(_ challenge: GFNDeviceLoginChallenge) async throws {
-        _ = try await gfnSource.auth.pollForDeviceToken(challenge: challenge)
-        isGFNSignedIn = true
+        let account = try await gfnSource.auth.pollForDeviceToken(challenge: challenge)
+        selectedGFNAccountId = account.accountId
+        syncAccountState()
         await refreshConsoles()
     }
 
-    func signOutGFN() async {
-        gfnSource.auth.signOut()
-        isGFNSignedIn = false
+    func signOutGFN(accountId: String) async {
+        gfnSource.auth.removeAccount(accountId: accountId)
+        syncAccountState()
+        await refreshConsoles()
+    }
+
+    func signOutAllGFN() async {
+        gfnSource.auth.signOutAll()
+        syncAccountState()
         await refreshConsoles()
     }
 
@@ -247,13 +279,19 @@ final class AppState: ObservableObject {
 
     func completePSNLogin(redirectURL: String, clientDuid: String) async throws {
         _ = try await playStationSource.psnAuth.exchangeRedirectURL(redirectURL, clientDuid: clientDuid)
-        isPSNSignedIn = true
+        syncAccountState()
         await refreshConsoles()
     }
 
-    func signOutPSN() async {
-        playStationSource.psnAuth.signOut()
-        isPSNSignedIn = false
+    func signOutPSN(accountId: String) async {
+        playStationSource.psnAuth.removeAccount(accountId: accountId)
+        syncAccountState()
+        await refreshConsoles()
+    }
+
+    func signOutAllPSN() async {
+        playStationSource.psnAuth.signOutAll()
+        syncAccountState()
         await refreshConsoles()
     }
 

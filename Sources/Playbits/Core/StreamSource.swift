@@ -45,6 +45,7 @@ public struct StreamConsole: Identifiable, Hashable, Sendable {
     public let platform: ConsolePlatform
     public let powerState: String
     public let subtitle: String
+    public let accountId: String?
 
     public init(
         id: String,
@@ -52,7 +53,8 @@ public struct StreamConsole: Identifiable, Hashable, Sendable {
         model: String,
         platform: ConsolePlatform,
         powerState: String,
-        subtitle: String = ""
+        subtitle: String = "",
+        accountId: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -60,6 +62,7 @@ public struct StreamConsole: Identifiable, Hashable, Sendable {
         self.platform = platform
         self.powerState = powerState
         self.subtitle = subtitle
+        self.accountId = accountId
     }
 
     public var isAwake: Bool {

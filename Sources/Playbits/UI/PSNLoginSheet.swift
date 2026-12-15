@@ -60,14 +60,10 @@ struct PSNLoginSheet: View {
             }
 
             HStack {
-                if appState.isPSNSignedIn {
-                    Button("Sign Out of PSN", role: .destructive) {
-                        Task {
-                            await appState.signOutPSN()
-                            dismiss()
-                        }
-                    }
-                    .buttonStyle(.bordered)
+                if !appState.psnAccounts.isEmpty {
+                    Text("Adds a new account without replacing existing PSN accounts.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Spacer()

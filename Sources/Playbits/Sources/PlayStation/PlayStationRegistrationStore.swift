@@ -3,6 +3,9 @@ import Foundation
 public struct RegisteredPlayStationConsole: Identifiable, Codable, Hashable, Sendable {
     public var id: String {
         if let duidHex, !duidHex.isEmpty {
+            if !psnAccountIdBase64.isEmpty {
+                return "psn:\(duidHex):\(psnAccountIdBase64)"
+            }
             return "psn:\(duidHex)"
         }
         return "lan:\(host):\(psnAccountIdBase64)"

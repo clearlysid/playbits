@@ -40,7 +40,15 @@ enum PlaybitsStorage {
         didSeed = true
 
         let fm = FileManager.default
-        let filenames = ["xbox_auth.json", "psn_auth.json", "playstation.json", "gfn_auth.json"]
+        let filenames = [
+            "xbox_accounts.json",
+            "xbox_auth.json",
+            "psn_accounts.json",
+            "psn_auth.json",
+            "playstation.json",
+            "gfn_accounts.json",
+            "gfn_auth.json",
+        ]
         for name in filenames {
             let dest = dir.appendingPathComponent(name)
             guard !fm.fileExists(atPath: dest.path) else { continue }

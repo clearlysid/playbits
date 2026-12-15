@@ -72,7 +72,7 @@ struct AddConsoleSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .padding(24)
-        .frame(width: 540, height: 410)
+        .frame(width: 540, height: 460)
         .onDisappear {
             xboxAuthTask?.cancel()
         }
@@ -80,26 +80,66 @@ struct AddConsoleSheet: View {
 
     private var geforceNowSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Stream your PC game library from NVIDIA GeForce NOW over WebRTC with MetalFX & 2x Frame Generation.")
+            Text("Stream PC game libraries from one or more NVIDIA GeForce NOW accounts over WebRTC with MetalFX & 2x Frame Generation.")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
+
+            if !appState.gfnAccounts.isEmpty {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(appState.gfnAccounts) { account in
+                            HStack(spacing: 10) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(account.displayName)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .lineLimit(1)
+                                    if let email = account.email, !email.isEmpty, email != account.displayName {
+                                        Text(email)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                Button("Games") {
+                                    appState.selectedGFNAccountId = account.accountId
+                                    dismiss()
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                        appState.showGFNGamePicker = true
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Button("Sign Out", role: .destructive) {
+                                    Task { await appState.signOutGFN(accountId: account.accountId) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(.white.opacity(0.06)))
+                        }
+                    }
+                }
+                .frame(maxHeight: 170)
+            }
 
             Button {
                 dismiss()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    if appState.isGFNSignedIn {
-                        appState.showGFNGamePicker = true
-                    } else {
-                        appState.showGFNLoginSheet = true
-                    }
+                    appState.showGFNLoginSheet = true
                 }
             } label: {
                 HStack {
-                    Image(systemName: "bolt.fill")
+                    Image(systemName: appState.gfnAccounts.isEmpty ? "bolt.fill" : "person.badge.plus")
                         .foregroundStyle(ConsolePlatform.geforceNow.accentColor)
                         .frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(appState.isGFNSignedIn ? "GeForce NOW Connected — Browse Games" : "Sign in with NVIDIA GeForce NOW")
+                        Text(appState.gfnAccounts.isEmpty ? "Sign in with NVIDIA GeForce NOW" : "Add Another NVIDIA Account")
                             .font(.system(size: 14, weight: .semibold))
                         Text("Device-code OAuth sign-in, library browse, and WebRTC streaming")
                             .font(.system(size: 12))
@@ -117,14 +157,15 @@ struct AddConsoleSheet: View {
             Spacer(minLength: 0)
 
             HStack {
-                if appState.isGFNSignedIn {
-                    Button("Manage Account") {
+                if !appState.gfnAccounts.isEmpty {
+                    Button("Browse Games") {
                         dismiss()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            appState.showGFNLoginSheet = true
+                            appState.showGFNGamePicker = true
                         }
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderedProminent)
+                    .tint(ConsolePlatform.geforceNow.accentColor)
                 }
                 Spacer()
                 Button("Done") { dismiss() }
@@ -135,9 +176,43 @@ struct AddConsoleSheet: View {
 
     private var playStationSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Connect a PlayStation 5 or PlayStation 4 using libchiaki.")
+            Text("Connect PlayStation 5 or PlayStation 4 consoles across one or more PSN accounts.")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
+
+            if !appState.psnAccounts.isEmpty {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(appState.psnAccounts) { account in
+                            HStack(spacing: 10) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(account.displayName)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .lineLimit(1)
+                                    if account.displayName != account.psnAccountIdBase64 {
+                                        Text(account.psnAccountIdBase64)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                Button("Remove", role: .destructive) {
+                                    Task { await appState.signOutPSN(accountId: account.psnAccountIdBase64) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(.white.opacity(0.06)))
+                        }
+                    }
+                }
+                .frame(maxHeight: 150)
+            }
 
             Button {
                 dismiss()
@@ -146,12 +221,12 @@ struct AddConsoleSheet: View {
                 }
             } label: {
                 HStack {
-                    Image(systemName: "globe")
+                    Image(systemName: appState.psnAccounts.isEmpty ? "globe" : "person.badge.plus")
                         .frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(appState.isPSNSignedIn ? "PSN Connected — Manage Account" : "Sign in with PlayStation Network")
+                        Text(appState.psnAccounts.isEmpty ? "Sign in with PlayStation Network" : "Add Another PSN Account")
                             .font(.system(size: 14, weight: .semibold))
-                        Text("Auto-discovers your PS5/PS4 and connects over the Internet (RUDP)")
+                        Text("Auto-discovers PS5/PS4 consoles and connects over the Internet (RUDP)")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
@@ -192,6 +267,16 @@ struct AddConsoleSheet: View {
             Spacer(minLength: 0)
 
             HStack {
+                if !appState.psnAccounts.isEmpty {
+                    Button("Refresh Consoles") {
+                        Task {
+                            await appState.refreshConsoles()
+                            dismiss()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(ConsolePlatform.playstation.accentColor)
+                }
                 Spacer()
                 Button("Done") { dismiss() }
                     .buttonStyle(.bordered)
@@ -201,47 +286,7 @@ struct AddConsoleSheet: View {
 
     private var xboxSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if appState.isXboxSignedIn && xboxPrompt == nil {
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                    Text("Signed in to Xbox Live")
-                        .font(.system(size: 14, weight: .semibold))
-                    Spacer()
-                }
-                .padding(12)
-                .background(RoundedRectangle(cornerRadius: 10).fill(.white.opacity(0.06)))
-
-                Text("Your Xbox consoles are synced automatically in the background.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-
-                if let xboxError {
-                    Text(xboxError)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-
-                Spacer(minLength: 0)
-
-                HStack {
-                    Button("Sign Out", role: .destructive) {
-                        Task { await appState.signOutXbox() }
-                    }
-                    .buttonStyle(.bordered)
-
-                    Spacer()
-
-                    Button("Refresh Consoles") {
-                        Task {
-                            await appState.refreshConsoles()
-                            dismiss()
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(ConsolePlatform.xbox.accentColor)
-                }
-            } else if let prompt = xboxPrompt {
+            if let prompt = xboxPrompt {
                 Text("Enter this code on Microsoft's sign-in page:")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
@@ -295,8 +340,72 @@ struct AddConsoleSheet: View {
                     }
                     .buttonStyle(.bordered)
                 }
+            } else if !appState.xboxAccounts.isEmpty {
+                Text("Signed-in Xbox Live accounts sync their consoles automatically.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(appState.xboxAccounts) { account in
+                            HStack(spacing: 10) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(account.displayName)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .lineLimit(1)
+                                    if let xuid = account.xuid, !xuid.isEmpty, account.displayName != xuid {
+                                        Text("XUID: \(xuid)")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                Button("Sign Out", role: .destructive) {
+                                    Task { await appState.signOutXbox(accountId: account.accountId) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(.white.opacity(0.06)))
+                        }
+                    }
+                }
+                .frame(maxHeight: 190)
+
+                if let xboxError {
+                    Text(xboxError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                Spacer(minLength: 0)
+
+                HStack {
+                    Button {
+                        startXboxSignIn()
+                    } label: {
+                        Label("Add Another Account", systemImage: "person.badge.plus")
+                    }
+                    .buttonStyle(.bordered)
+
+                    Spacer()
+
+                    Button("Refresh Consoles") {
+                        Task {
+                            await appState.refreshConsoles()
+                            dismiss()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(ConsolePlatform.xbox.accentColor)
+                }
             } else {
-                Text("Sign in with your Microsoft / Xbox account directly — no local server needed.")
+                Text("Sign in with one or more Microsoft / Xbox accounts directly — no local server needed.")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
 

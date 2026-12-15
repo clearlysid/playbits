@@ -14,6 +14,10 @@ struct GFNGamePickerSheet: View {
         GridItem(.adaptive(minimum: 180, maximum: 220), spacing: 14)
     ]
 
+    private var activeAccountId: String? {
+        appState.selectedGFNAccountId ?? appState.gfnAccounts.first?.accountId
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
@@ -22,8 +26,34 @@ struct GFNGamePickerSheet: View {
                     .foregroundStyle(ConsolePlatform.geforceNow.accentColor)
                 Text("GeForce NOW")
                     .font(.system(size: 20, weight: .bold))
+
+                if appState.gfnAccounts.count > 1 {
+                    Picker("Account", selection: Binding(
+                        get: { activeAccountId ?? "" },
+                        set: { newId in
+                            appState.selectedGFNAccountId = newId
+                            if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                loadLibrary()
+                            } else {
+                                performSearch(searchText)
+                            }
+                        }
+                    )) {
+                        ForEach(appState.gfnAccounts) { account in
+                            Text(account.displayName).tag(account.accountId)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 180)
+                } else if let account = appState.gfnAccounts.first {
+                    Text("· \(account.displayName)")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
                 Spacer()
-                Button("Account") {
+                Button("Accounts") {
                     dismiss()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                         appState.showGFNLoginSheet = true
@@ -131,9 +161,10 @@ struct GFNGamePickerSheet: View {
 
     private func gameCard(_ game: GFNGame) -> some View {
         Button {
+            let accountId = activeAccountId
             dismiss()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                appState.launchGFNGame(game)
+                appState.launchGFNGame(game, accountId: accountId)
             }
         } label: {
             VStack(alignment: .leading, spacing: 8) {
@@ -184,11 +215,16 @@ struct GFNGamePickerSheet: View {
     }
 
     private func loadLibrary() {
+        guard let accountId = activeAccountId else {
+            isLoading = false
+            errorMessage = GFNAuthError.notSignedIn.localizedDescription
+            return
+        }
         isLoading = true
         errorMessage = nil
         Task {
             do {
-                let jwt = try await GFNAuthManager.shared.validGfnJwt()
+                let jwt = try await GFNAuthManager.shared.validGfnJwt(forAccountId: accountId)
                 let list = try await GFNClient.shared.fetchLibraryGames(token: jwt)
                 await MainActor.run {
                     self.games = list
@@ -204,11 +240,16 @@ struct GFNGamePickerSheet: View {
     }
 
     private func performSearch(_ query: String) {
+        guard let accountId = activeAccountId else {
+            isLoading = false
+            errorMessage = GFNAuthError.notSignedIn.localizedDescription
+            return
+        }
         isLoading = true
         errorMessage = nil
         Task {
             do {
-                let jwt = try await GFNAuthManager.shared.validGfnJwt()
+                let jwt = try await GFNAuthManager.shared.validGfnJwt(forAccountId: accountId)
                 let list = try await GFNClient.shared.searchGames(query: query, token: jwt)
                 await MainActor.run {
                     self.games = list

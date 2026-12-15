@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-struct GFNAuthTokens: Codable, Sendable {
+struct GFNAuthTokens: Codable, Equatable, Sendable {
     var accessToken: String
     var refreshToken: String?
     var idToken: String?
@@ -11,9 +11,44 @@ struct GFNAuthTokens: Codable, Sendable {
     var userId: String?
     var displayName: String?
     var email: String?
+    var customName: String?
 
     var isExpired: Bool {
         Date().timeIntervalSince1970 >= (expiresAt - 600)
+    }
+}
+
+struct GFNAccount: Identifiable, Codable, Equatable, Sendable {
+    var id: String { accountId }
+    var accountId: String
+    var tokens: GFNAuthTokens
+
+    var displayName: String {
+        if let name = tokens.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        if let email = tokens.email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+            return email
+        }
+        if let userId = tokens.userId?.trimmingCharacters(in: .whitespacesAndNewlines), !userId.isEmpty {
+            return userId
+        }
+        return "NVIDIA Account"
+    }
+
+    var email: String? {
+        tokens.email
+    }
+
+    var cardDisplayName: String {
+        if let custom = tokens.customName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        if let user = tokens.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !user.isEmpty {
+            let first = user.split(separator: " ").first.map(String.init) ?? user
+            return "\(first)'s GeForce NOW"
+        }
+        return "GeForce NOW"
     }
 }
 
@@ -28,6 +63,7 @@ struct GFNDeviceLoginChallenge: Sendable {
 
 enum GFNAuthError: LocalizedError {
     case notSignedIn
+    case accountNotSignedIn(String)
     case deviceAuthFailed(String)
     case tokenExchangeFailed(String)
     case authorizationExpired
@@ -36,6 +72,7 @@ enum GFNAuthError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notSignedIn: return "Not signed in to NVIDIA GeForce NOW."
+        case .accountNotSignedIn: return "The NVIDIA GeForce NOW account is not signed in."
         case .deviceAuthFailed(let msg): return "NVIDIA login init failed: \(msg)"
         case .tokenExchangeFailed(let msg): return "NVIDIA token exchange failed: \(msg)"
         case .authorizationExpired: return "Login code expired. Please try again."
@@ -44,8 +81,9 @@ enum GFNAuthError: LocalizedError {
     }
 }
 
-/// Handles NVIDIA GeForce NOW OAuth device-code login, token refresh, and persistence (`gfn_auth.json`).
-final class GFNAuthManager {
+/// Handles multi-account NVIDIA GeForce NOW OAuth device-code login, per-account token refresh,
+/// and persistence in `gfn_accounts.json` with automatic migration from `gfn_auth.json`.
+final class GFNAuthManager: @unchecked Sendable {
     static let shared = GFNAuthManager()
 
     static let tokenEndpoint = URL(string: "https://login.nvidia.com/token")!
@@ -59,54 +97,130 @@ final class GFNAuthManager {
         "Mozilla/5.0 (X11; Linux x86_64; Steam Deck) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
     static let playOrigin = "https://play.geforcenow.com"
     static let playReferer = "https://play.geforcenow.com/"
+    static let legacyAccountId = "legacy"
 
+    private let accountsFileURL: URL
+    private let legacyFileURL: URL
     private let lock = NSLock()
-    private var cachedTokens: GFNAuthTokens?
 
-    var storageURL: URL {
-        PlaybitsStorage.fileURL("gfn_auth.json")
+    init(
+        accountsFileURL: URL = PlaybitsStorage.fileURL("gfn_accounts.json"),
+        legacyFileURL: URL = PlaybitsStorage.fileURL("gfn_auth.json")
+    ) {
+        self.accountsFileURL = accountsFileURL
+        self.legacyFileURL = legacyFileURL
+        lock.withLock {
+            migrateLegacyFileIfNeededLocked()
+        }
+    }
+
+    var accounts: [GFNAccount] {
+        lock.withLock {
+            loadAccountsMapLocked().values.sorted { lhs, rhs in
+                let cmp = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+                if cmp != .orderedSame {
+                    return cmp == .orderedAscending
+                }
+                return lhs.accountId < rhs.accountId
+            }
+        }
     }
 
     var isSignedIn: Bool {
-        loadTokens() != nil
+        !accounts.isEmpty
     }
 
-    var currentUserName: String? {
-        loadTokens()?.displayName ?? loadTokens()?.email
+    func account(forAccountId accountId: String) -> GFNAccount? {
+        guard !accountId.isEmpty else { return nil }
+        return lock.withLock {
+            loadAccountsMapLocked()[accountId]
+        }
+    }
+
+    func addOrUpdateAccount(_ account: GFNAccount) {
+        lock.withLock {
+            var map = loadAccountsMapLocked()
+            var merged = account
+            if let existing = map[account.accountId],
+               (merged.tokens.customName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                merged.tokens.customName = existing.tokens.customName
+            }
+            map[merged.accountId] = merged
+            saveAccountsMapLocked(map)
+        }
+    }
+
+    func setCustomName(_ name: String, forAccountId accountId: String) {
+        lock.withLock {
+            var map = loadAccountsMapLocked()
+            guard var account = map[accountId] else { return }
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            account.tokens.customName = trimmed.isEmpty ? nil : trimmed
+            map[accountId] = account
+            saveAccountsMapLocked(map)
+        }
+    }
+
+    func removeAccount(accountId: String) {
+        lock.withLock {
+            var map = loadAccountsMapLocked()
+            map.removeValue(forKey: accountId)
+            saveAccountsMapLocked(map)
+        }
+    }
+
+    func signOutAll() {
+        lock.withLock {
+            saveAccountsMapLocked([:])
+        }
+    }
+
+    private func migrateLegacyFileIfNeededLocked() {
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: accountsFileURL.path),
+              fm.fileExists(atPath: legacyFileURL.path),
+              let data = try? Data(contentsOf: legacyFileURL),
+              let legacyTokens = try? JSONDecoder().decode(GFNAuthTokens.self, from: data)
+        else { return }
+
+        let accountId = Self.stableAccountId(for: legacyTokens, fallback: Self.legacyAccountId)
+        let migrated = GFNAccount(accountId: accountId, tokens: legacyTokens)
+        saveAccountsMapLocked([accountId: migrated])
+    }
+
+    private func loadAccountsMapLocked() -> [String: GFNAccount] {
+        migrateLegacyFileIfNeededLocked()
+        guard let data = try? Data(contentsOf: accountsFileURL) else {
+            return [:]
+        }
+        if let dict = try? JSONDecoder().decode([String: GFNAccount].self, from: data) {
+            return dict
+        }
+        if let array = try? JSONDecoder().decode([GFNAccount].self, from: data) {
+            return Dictionary(uniqueKeysWithValues: array.map { ($0.accountId, $0) })
+        }
+        return [:]
+    }
+
+    private func saveAccountsMapLocked(_ map: [String: GFNAccount]) {
+        if let data = try? PlaybitsStorage.prettyEncoder.encode(map) {
+            try? data.write(to: accountsFileURL, options: .atomic)
+        }
+    }
+
+    private static func stableAccountId(for tokens: GFNAuthTokens, fallback: String) -> String {
+        for candidate in [tokens.userId, tokens.email, tokens.displayName] {
+            if let value = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                return value
+            }
+        }
+        return fallback
     }
 
     static var stableDeviceId: String {
         let seed = "\(ProcessInfo.processInfo.hostName):playbits-gfn-device"
         let digest = SHA256.hash(data: Data(seed.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
-    }
-
-    func loadTokens() -> GFNAuthTokens? {
-        lock.lock()
-        defer { lock.unlock() }
-        if let cachedTokens { return cachedTokens }
-        guard let data = try? Data(contentsOf: storageURL),
-              let decoded = try? JSONDecoder().decode(GFNAuthTokens.self, from: data) else {
-            return nil
-        }
-        cachedTokens = decoded
-        return decoded
-    }
-
-    func saveTokens(_ tokens: GFNAuthTokens) {
-        lock.lock()
-        cachedTokens = tokens
-        lock.unlock()
-        if let data = try? PlaybitsStorage.prettyEncoder.encode(tokens) {
-            try? data.write(to: storageURL, options: .atomic)
-        }
-    }
-
-    func signOut() {
-        lock.lock()
-        cachedTokens = nil
-        lock.unlock()
-        try? FileManager.default.removeItem(at: storageURL)
     }
 
     /// Starts the NVIDIA device-code OAuth flow (works identically on macOS and iPadOS).
@@ -172,7 +286,7 @@ final class GFNAuthManager {
     }
 
     /// Polls NVIDIA's `/token` endpoint until the user completes authorization in their browser.
-    func pollForDeviceToken(challenge: GFNDeviceLoginChallenge) async throws -> GFNAuthTokens {
+    func pollForDeviceToken(challenge: GFNDeviceLoginChallenge) async throws -> GFNAccount {
         var interval = UInt64(challenge.intervalSeconds) * 1_000_000_000
 
         while Date().timeIntervalSince1970 < challenge.expiresAt {
@@ -221,8 +335,10 @@ final class GFNAuthManager {
                     tokens.displayName = info.preferred_username ?? info.name ?? info.email
                     tokens.email = info.email
                 }
-                saveTokens(tokens)
-                return tokens
+                let accountId = Self.stableAccountId(for: tokens, fallback: UUID().uuidString)
+                let account = GFNAccount(accountId: accountId, tokens: tokens)
+                addOrUpdateAccount(account)
+                return account
             }
 
             let err = payload?.error ?? ""
@@ -243,18 +359,19 @@ final class GFNAuthManager {
         throw GFNAuthError.authorizationExpired
     }
 
-    /// Returns a valid JWT (`idToken` preferred for GFNJWT, falling back to `accessToken`), refreshing if needed.
-    func validGfnJwt() async throws -> String {
-        guard var tokens = loadTokens() else {
-            throw GFNAuthError.notSignedIn
+    /// Returns a valid JWT (`idToken` preferred for GFNJWT, falling back to `accessToken`)
+    /// strictly for the specified GFN account, refreshing and persisting only that account if needed.
+    func validGfnJwt(forAccountId accountId: String) async throws -> String {
+        guard var currentAccount = account(forAccountId: accountId) else {
+            throw GFNAuthError.accountNotSignedIn(accountId)
         }
 
-        if tokens.isExpired {
-            tokens = try await refreshTokens(tokens)
-            saveTokens(tokens)
+        if currentAccount.tokens.isExpired {
+            currentAccount.tokens = try await refreshTokens(currentAccount.tokens)
+            addOrUpdateAccount(currentAccount)
         }
 
-        return tokens.idToken ?? tokens.accessToken
+        return currentAccount.tokens.idToken ?? currentAccount.tokens.accessToken
     }
 
     private func refreshTokens(_ current: GFNAuthTokens) async throws -> GFNAuthTokens {
@@ -307,7 +424,8 @@ final class GFNAuthManager {
             authClientId: current.authClientId,
             userId: current.userId,
             displayName: current.displayName,
-            email: current.email
+            email: current.email,
+            customName: current.customName
         )
     }
 

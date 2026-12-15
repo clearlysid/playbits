@@ -125,10 +125,15 @@ final class PlayStationSession: StreamSession {
 
         // If this console was discovered via PSN, perform RUDP holepunching over the Internet
         if let duidHex = registration.duidHex, !duidHex.isEmpty {
+            let ownerAccountId = registration.psnAccountIdBase64.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !ownerAccountId.isEmpty, psnAuth.account(forAccountId: ownerAccountId) != nil else {
+                emitState(.failed("Sign in to the PSN account that owns \(registration.name)"))
+                return
+            }
+
             emitState(.connecting("Refreshing PSN token…"))
             do {
-                let tokens = try await psnAuth.getValidTokens()
-                registration.psnAccountIdBase64 = tokens.psnAccountIdBase64
+                let tokens = try await psnAuth.getValidTokens(forAccountId: ownerAccountId)
 
                 emitState(.connecting("Initializing PSN remote session…"))
                 let hp: ChiakiHolepunchSession? = tokens.accessToken.withCString { tokenPtr in

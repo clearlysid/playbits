@@ -58,8 +58,10 @@ enum XboxSignalingError: LocalizedError {
 }
 
 /// Direct native REST client for Xbox Live xHome streaming (no local Node proxy required).
+/// Bound to a specific Xbox account ID for multi-account support.
 final class XboxSignalingClient: @unchecked Sendable {
     let auth: XboxAuthManager
+    let accountId: String
     private let session: URLSession
 
     private static let deviceInfoHeader: String = {
@@ -108,8 +110,9 @@ final class XboxSignalingClient: @unchecked Sendable {
         return "{}"
     }()
 
-    init(auth: XboxAuthManager) {
+    init(auth: XboxAuthManager, accountId: String) {
         self.auth = auth
+        self.accountId = accountId
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 20
         self.session = URLSession(configuration: config)
@@ -125,7 +128,8 @@ final class XboxSignalingClient: @unchecked Sendable {
                 model: dto.consoleType,
                 platform: .xbox,
                 powerState: dto.powerState,
-                subtitle: dto.serverId
+                subtitle: dto.serverId,
+                accountId: accountId
             )
         }
     }
@@ -161,7 +165,7 @@ final class XboxSignalingClient: @unchecked Sendable {
     }
 
     func fetchMSALToken() async throws -> String {
-        try await auth.getConsoleTransferToken()
+        try await auth.getConsoleTransferToken(forAccountId: accountId)
     }
 
     func sendMSALConnect(sessionPath: String, userToken: String) async throws {
@@ -235,7 +239,7 @@ final class XboxSignalingClient: @unchecked Sendable {
     private func request(method: String, path: String, body: Data? = nil, allowRetry: Bool = true) async throws -> Data {
         let (data, status) = try await rawRequest(method: method, path: path, body: body)
         if status == 401 && allowRetry {
-            auth.invalidateStreamingCache()
+            auth.invalidateStreamingCache(forAccountId: accountId)
             return try await request(method: method, path: path, body: body, allowRetry: false)
         }
         guard (200...299).contains(status) else {
@@ -246,7 +250,7 @@ final class XboxSignalingClient: @unchecked Sendable {
     }
 
     private func rawRequest(method: String, path: String, body: Data? = nil) async throws -> (Data, Int) {
-        let streamAuth = try await auth.getXHomeStreamingAuth()
+        let streamAuth = try await auth.getXHomeStreamingAuth(forAccountId: accountId)
         guard let url = URL(string: streamAuth.baseURI + path) else {
             throw XboxSignalingError.invalidURL
         }

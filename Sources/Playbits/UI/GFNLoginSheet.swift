@@ -14,6 +14,7 @@ struct GFNLoginSheet: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var authTask: Task<Void, Never>?
+    @State private var cardNames: [String: String] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -33,43 +34,7 @@ struct GFNLoginSheet: View {
                 .buttonStyle(.plain)
             }
 
-            if appState.isGFNSignedIn {
-                HStack(spacing: 12) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 26))
-                        .foregroundStyle(.green)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("NVIDIA GeForce NOW Connected")
-                            .font(.system(size: 15, weight: .semibold))
-                        if let user = GFNAuthManager.shared.currentUserName {
-                            Text(user)
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer()
-                }
-                .padding(14)
-                .background(RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.07)))
-
-                HStack {
-                    Button("Sign Out", role: .destructive) {
-                        Task {
-                            await appState.signOutGFN()
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    Spacer()
-                    Button("Browse Games") {
-                        dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            appState.showGFNGamePicker = true
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(ConsolePlatform.geforceNow.accentColor)
-                }
-            } else if let challenge {
+            if let challenge {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Open NVIDIA's sign-in page in your browser and confirm this code:")
                         .font(.system(size: 13))
@@ -102,7 +67,95 @@ struct GFNLoginSheet: View {
                         Text("Waiting for sign-in…")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
+
+                        Spacer()
+
+                        Button("Cancel") {
+                            authTask?.cancel()
+                            self.challenge = nil
+                            isLoading = false
+                        }
+                        .buttonStyle(.bordered)
                     }
+                }
+            } else if !appState.gfnAccounts.isEmpty {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(appState.gfnAccounts) { account in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.green)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(account.displayName)
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .lineLimit(1)
+                                        if let email = account.email, !email.isEmpty, email != account.displayName {
+                                            Text(email)
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                    Button("Sign Out", role: .destructive) {
+                                        Task {
+                                            await appState.signOutGFN(accountId: account.accountId)
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+
+                                HStack(spacing: 8) {
+                                    TextField(
+                                        "Card name (e.g. \(account.cardDisplayName))",
+                                        text: Binding(
+                                            get: { cardNames[account.accountId] ?? account.cardDisplayName },
+                                            set: { cardNames[account.accountId] = $0 }
+                                        )
+                                    )
+                                    .textFieldStyle(.roundedBorder)
+                                    Button("Save") {
+                                        let value = cardNames[account.accountId] ?? account.cardDisplayName
+                                        GFNAuthManager.shared.setCustomName(value, forAccountId: account.accountId)
+                                        Task { await appState.refreshConsoles() }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(12)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(.white.opacity(0.07)))
+                        }
+                    }
+                }
+                .frame(maxHeight: 160)
+
+                HStack {
+                    Button {
+                        startDeviceLogin()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isLoading {
+                                ProgressView().controlSize(.small)
+                            }
+                            Label(isLoading ? "Starting Login…" : "Add Another Account", systemImage: "person.badge.plus")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isLoading)
+
+                    Spacer()
+
+                    Button("Browse Games") {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            appState.showGFNGamePicker = true
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(ConsolePlatform.geforceNow.accentColor)
                 }
             } else {
                 Text("Sign in with your NVIDIA account to stream your GeForce NOW library natively with MetalFX and 2x Frame Generation.")
@@ -137,7 +190,7 @@ struct GFNLoginSheet: View {
             Spacer(minLength: 0)
         }
         .padding(24)
-        .frame(width: 460, height: 300)
+        .frame(width: 480, height: 340)
         .onDisappear {
             authTask?.cancel()
         }

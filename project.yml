@@ -124,7 +124,7 @@ targets:
             SEED_SRC="$HOME/Library/Application Support/Playbits"
             SEED_DST="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/SeedData"
             mkdir -p "$SEED_DST"
-            for f in xbox_auth.json psn_auth.json playstation.json; do
+            for f in xbox_accounts.json xbox_auth.json psn_accounts.json psn_auth.json playstation.json gfn_accounts.json gfn_auth.json; do
               if [ -f "$SEED_SRC/$f" ]; then
                 cp "$SEED_SRC/$f" "$SEED_DST/$f"
               fi

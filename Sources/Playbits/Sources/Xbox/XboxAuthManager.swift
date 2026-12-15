@@ -1,12 +1,42 @@
 import Foundation
 
-public struct XboxAuthTokens: Codable, Sendable {
+public struct XboxAuthTokens: Codable, Equatable, Sendable {
     public var accessToken: String
     public var refreshToken: String
     public var expiresAt: Date
 
     public var isExpired: Bool {
         Date().addingTimeInterval(120) >= expiresAt
+    }
+}
+
+public struct XboxAccount: Identifiable, Codable, Equatable, Sendable {
+    public var id: String { accountId }
+    public var accountId: String
+    public var xuid: String?
+    public var gamertag: String?
+    public var tokens: XboxAuthTokens
+
+    public init(
+        accountId: String,
+        xuid: String? = nil,
+        gamertag: String? = nil,
+        tokens: XboxAuthTokens
+    ) {
+        self.accountId = accountId
+        self.xuid = xuid
+        self.gamertag = gamertag
+        self.tokens = tokens
+    }
+
+    public var displayName: String {
+        if let gtg = gamertag?.trimmingCharacters(in: .whitespacesAndNewlines), !gtg.isEmpty {
+            return gtg
+        }
+        if let xuid = xuid?.trimmingCharacters(in: .whitespacesAndNewlines), !xuid.isEmpty {
+            return xuid
+        }
+        return "Xbox Account"
     }
 }
 
@@ -31,6 +61,7 @@ public struct XboxStreamingSessionAuth: Sendable {
 
 enum XboxAuthError: LocalizedError {
     case notSignedIn
+    case accountNotSignedIn(String)
     case httpError(Int, String)
     case decodingError(String)
     case timeout
@@ -38,6 +69,7 @@ enum XboxAuthError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notSignedIn: return "Not signed in to Xbox."
+        case .accountNotSignedIn: return "The Xbox account that owns this console is not signed in."
         case .httpError(let code, let body): return "Xbox Auth HTTP \(code): \(body)"
         case .decodingError(let msg): return "Xbox Auth decode error: \(msg)"
         case .timeout: return "Xbox sign-in timed out."
@@ -45,48 +77,132 @@ enum XboxAuthError: LocalizedError {
     }
 }
 
-/// Standalone native Swift Xbox MSAL + XSTS + xHome streaming authentication manager.
-/// Persists refresh tokens in ~/Library/Application Support/Playbits/xbox_auth.json.
+/// Standalone native Swift multi-account Xbox MSAL + XSTS + xHome streaming authentication manager.
+/// Persists accounts in ~/Library/Application Support/Playbits/xbox_accounts.json with automatic migration from xbox_auth.json.
 final class XboxAuthManager: @unchecked Sendable {
     static let clientId = "1f907974-e22b-4810-a9de-d9647380c97e"
     static let scope = "xboxlive.signin openid profile offline_access"
+    static let legacyAccountId = "legacy"
 
-    private let fileURL: URL
+    private let accountsFileURL: URL
+    private let legacyFileURL: URL
+    private let lock = NSLock()
     private let session: URLSession
-    private var cachedStreamingAuth: XboxStreamingSessionAuth?
+    private var cachedStreamingAuth: [String: XboxStreamingSessionAuth] = [:]
 
-    init() {
-        self.fileURL = PlaybitsStorage.fileURL("xbox_auth.json")
+    init(
+        accountsFileURL: URL = PlaybitsStorage.fileURL("xbox_accounts.json"),
+        legacyFileURL: URL = PlaybitsStorage.fileURL("xbox_auth.json")
+    ) {
+        self.accountsFileURL = accountsFileURL
+        self.legacyFileURL = legacyFileURL
 
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 20
         self.session = URLSession(configuration: config)
+
+        lock.lock()
+        migrateLegacyFileIfNeededLocked()
+        lock.unlock()
     }
 
-    var isSignedIn: Bool {
-        loadTokens() != nil
-    }
-
-    func loadTokens() -> XboxAuthTokens? {
-        guard let data = try? Data(contentsOf: fileURL),
-              let tokens = try? JSONDecoder().decode(XboxAuthTokens.self, from: data)
-        else { return nil }
-        return tokens
-    }
-
-    func saveTokens(_ tokens: XboxAuthTokens) {
-        if let data = try? PlaybitsStorage.prettyEncoder.encode(tokens) {
-            try? data.write(to: fileURL, options: .atomic)
+    var accounts: [XboxAccount] {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadAccountsMapLocked().values.sorted { lhs, rhs in
+            let cmp = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+            if cmp != .orderedSame {
+                return cmp == .orderedAscending
+            }
+            return lhs.accountId < rhs.accountId
         }
     }
 
-    func signOut() {
-        cachedStreamingAuth = nil
-        try? FileManager.default.removeItem(at: fileURL)
+    var isSignedIn: Bool {
+        !accounts.isEmpty
     }
 
-    func invalidateStreamingCache() {
-        cachedStreamingAuth = nil
+    func account(forAccountId accountId: String) -> XboxAccount? {
+        guard !accountId.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return loadAccountsMapLocked()[accountId]
+    }
+
+    func addOrUpdateAccount(_ account: XboxAccount) {
+        lock.lock()
+        defer { lock.unlock() }
+        var map = loadAccountsMapLocked()
+        var merged = account
+        if let existing = map[account.accountId] {
+            if merged.xuid == nil || merged.xuid?.isEmpty == true {
+                merged.xuid = existing.xuid
+            }
+            if merged.gamertag == nil || merged.gamertag?.isEmpty == true {
+                merged.gamertag = existing.gamertag
+            }
+        }
+        map[merged.accountId] = merged
+        saveAccountsMapLocked(map)
+    }
+
+    func removeAccount(accountId: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        cachedStreamingAuth.removeValue(forKey: accountId)
+        var map = loadAccountsMapLocked()
+        map.removeValue(forKey: accountId)
+        saveAccountsMapLocked(map)
+    }
+
+    func signOutAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        cachedStreamingAuth.removeAll()
+        saveAccountsMapLocked([:])
+    }
+
+    func invalidateStreamingCache(forAccountId accountId: String) {
+        lock.lock()
+        cachedStreamingAuth.removeValue(forKey: accountId)
+        lock.unlock()
+    }
+
+    private func migrateLegacyFileIfNeededLocked() {
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: accountsFileURL.path),
+              fm.fileExists(atPath: legacyFileURL.path),
+              let data = try? Data(contentsOf: legacyFileURL),
+              let legacyTokens = try? JSONDecoder().decode(XboxAuthTokens.self, from: data)
+        else { return }
+
+        let migrated = XboxAccount(
+            accountId: Self.legacyAccountId,
+            xuid: nil,
+            gamertag: nil,
+            tokens: legacyTokens
+        )
+        saveAccountsMapLocked([migrated.accountId: migrated])
+    }
+
+    private func loadAccountsMapLocked() -> [String: XboxAccount] {
+        migrateLegacyFileIfNeededLocked()
+        guard let data = try? Data(contentsOf: accountsFileURL) else {
+            return [:]
+        }
+        if let dict = try? JSONDecoder().decode([String: XboxAccount].self, from: data) {
+            return dict
+        }
+        if let array = try? JSONDecoder().decode([XboxAccount].self, from: data) {
+            return Dictionary(uniqueKeysWithValues: array.map { ($0.accountId, $0) })
+        }
+        return [:]
+    }
+
+    private func saveAccountsMapLocked(_ map: [String: XboxAccount]) {
+        if let data = try? PlaybitsStorage.prettyEncoder.encode(map) {
+            try? data.write(to: accountsFileURL, options: .atomic)
+        }
     }
 
     // MARK: - Device Code Flow
@@ -120,7 +236,7 @@ final class XboxAuthManager: @unchecked Sendable {
         )
     }
 
-    func pollDeviceCodeAuth(_ prompt: XboxDeviceCodePrompt) async throws -> XboxAuthTokens {
+    func pollDeviceCodeAuth(_ prompt: XboxDeviceCodePrompt) async throws -> XboxAccount {
         let deadline = Date().addingTimeInterval(TimeInterval(prompt.expiresIn))
         let pollDelayNs = UInt64(max(2, prompt.interval)) * 1_000_000_000
 
@@ -139,9 +255,21 @@ final class XboxAuthManager: @unchecked Sendable {
 
             if (200...299).contains(status) {
                 let tokens = try parseMSALTokenResponse(data)
-                saveTokens(tokens)
-                cachedStreamingAuth = nil
-                return tokens
+                let identity = try? await resolveXboxIdentity(msalAccessToken: tokens.accessToken)
+                let stableId = identity?.xuid
+                    ?? identity?.gamertag
+                    ?? identity?.userHash
+                    ?? UUID().uuidString
+
+                let account = XboxAccount(
+                    accountId: stableId,
+                    xuid: identity?.xuid,
+                    gamertag: identity?.gamertag,
+                    tokens: tokens
+                )
+                addOrUpdateAccount(account)
+                invalidateStreamingCache(forAccountId: stableId)
+                return account
             }
 
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -158,10 +286,56 @@ final class XboxAuthManager: @unchecked Sendable {
 
     // MARK: - Streaming & Transfer Tokens
 
-    func getValidUserTokens() async throws -> XboxAuthTokens {
-        guard let current = loadTokens() else {
-            throw XboxAuthError.notSignedIn
+    /// For accounts migrated from legacy `xbox_auth.json` (which lack XUID/gamertag),
+    /// resolves the account's Xbox identity via XSTS and re-keys it under its stable XUID.
+    func resolveIdentityIfNeeded(forAccountId accountId: String) async -> String {
+        guard let existing = account(forAccountId: accountId) else {
+            return accountId
         }
+        let needsProfile = (existing.gamertag?.isEmpty ?? true) || (existing.xuid?.isEmpty ?? true) || accountId == Self.legacyAccountId
+        guard needsProfile else {
+            return accountId
+        }
+        guard let userTokens = try? await getValidUserTokens(forAccountId: accountId),
+              let identity = try? await resolveXboxIdentity(msalAccessToken: userTokens.accessToken)
+        else {
+            return accountId
+        }
+
+        let resolvedId: String
+        if accountId == Self.legacyAccountId,
+           let stable = identity.xuid ?? identity.gamertag ?? identity.userHash,
+           !stable.isEmpty {
+            resolvedId = stable
+        } else {
+            resolvedId = accountId
+        }
+
+        lock.withLock {
+            var map = loadAccountsMapLocked()
+            let latestTokens = map[accountId]?.tokens ?? userTokens
+            if resolvedId != accountId {
+                map.removeValue(forKey: accountId)
+                if let cached = cachedStreamingAuth.removeValue(forKey: accountId) {
+                    cachedStreamingAuth[resolvedId] = cached
+                }
+            }
+            map[resolvedId] = XboxAccount(
+                accountId: resolvedId,
+                xuid: identity.xuid ?? existing.xuid,
+                gamertag: identity.gamertag ?? existing.gamertag,
+                tokens: latestTokens
+            )
+            saveAccountsMapLocked(map)
+        }
+        return resolvedId
+    }
+
+    func getValidUserTokens(forAccountId accountId: String) async throws -> XboxAuthTokens {
+        guard let currentAccount = account(forAccountId: accountId) else {
+            throw XboxAuthError.accountNotSignedIn(accountId)
+        }
+        let current = currentAccount.tokens
         if !current.isExpired {
             return current
         }
@@ -177,32 +351,37 @@ final class XboxAuthManager: @unchecked Sendable {
             body: body
         )
         let refreshed = try parseMSALTokenResponse(data, fallbackRefreshToken: current.refreshToken)
-        saveTokens(refreshed)
+        var updatedAccount = currentAccount
+        updatedAccount.tokens = refreshed
+        addOrUpdateAccount(updatedAccount)
         return refreshed
     }
 
-    func getXHomeStreamingAuth() async throws -> XboxStreamingSessionAuth {
-        if let cached = cachedStreamingAuth, !cached.isExpired {
+    func getXHomeStreamingAuth(forAccountId accountId: String) async throws -> XboxStreamingSessionAuth {
+        let cached = lock.withLock { cachedStreamingAuth[accountId] }
+        if let cached, !cached.isExpired {
             return cached
         }
 
-        let userTokens = try await getValidUserTokens()
+        let userTokens = try await getValidUserTokens(forAccountId: accountId)
 
         // 1. Xbox Live User Auth -> XBL User Token
-        let xblUserToken = try await authenticateXboxLive(msalAccessToken: userTokens.accessToken)
+        let xblResult = try await authenticateXboxLive(msalAccessToken: userTokens.accessToken)
 
         // 2. XSTS Authorize for GSSV relying party
-        let gssvToken = try await authorizeXSTS(xblUserToken: xblUserToken, relyingParty: "http://gssv.xboxlive.com/")
+        let gssvResult = try await authorizeXSTS(xblUserToken: xblResult.token, relyingParty: "http://gssv.xboxlive.com/")
 
         // 3. Exchange GSSV token for xHome streaming token + default region baseUri
-        let streamAuth = try await loginXHome(gssvToken: gssvToken)
-        cachedStreamingAuth = streamAuth
+        let streamAuth = try await loginXHome(gssvToken: gssvResult.token)
+        lock.withLock {
+            cachedStreamingAuth[accountId] = streamAuth
+        }
         return streamAuth
     }
 
     /// Fetches the short-lived MSAL console transfer token (`lpt`) required by `/connect` when waking a console.
-    func getConsoleTransferToken() async throws -> String {
-        let userTokens = try await getValidUserTokens()
+    func getConsoleTransferToken(forAccountId accountId: String) async throws -> String {
+        let userTokens = try await getValidUserTokens(forAccountId: accountId)
         let body = formEncode([
             "client_id": Self.clientId,
             "scope": "service::http://Passport.NET/purpose::PURPOSE_XBOX_CLOUD_CONSOLE_TRANSFER_TOKEN",
@@ -224,7 +403,44 @@ final class XboxAuthManager: @unchecked Sendable {
 
     // MARK: - Private HTTP Helpers
 
-    private func authenticateXboxLive(msalAccessToken: String) async throws -> String {
+    private struct XBLAuthResult {
+        let token: String
+        let userHash: String?
+    }
+
+    private struct XSTSAuthResult {
+        let token: String
+        let xuid: String?
+        let gamertag: String?
+        let userHash: String?
+    }
+
+    private struct XboxIdentity {
+        let xuid: String?
+        let gamertag: String?
+        let userHash: String?
+    }
+
+    private func resolveXboxIdentity(msalAccessToken: String) async throws -> XboxIdentity {
+        let xbl = try await authenticateXboxLive(msalAccessToken: msalAccessToken)
+        if let xsts = try? await authorizeXSTS(xblUserToken: xbl.token, relyingParty: "http://xboxlive.com") {
+            return XboxIdentity(
+                xuid: xsts.xuid,
+                gamertag: xsts.gamertag,
+                userHash: xsts.userHash ?? xbl.userHash
+            )
+        }
+        if let gssv = try? await authorizeXSTS(xblUserToken: xbl.token, relyingParty: "http://gssv.xboxlive.com/") {
+            return XboxIdentity(
+                xuid: gssv.xuid,
+                gamertag: gssv.gamertag,
+                userHash: gssv.userHash ?? xbl.userHash
+            )
+        }
+        return XboxIdentity(xuid: nil, gamertag: nil, userHash: xbl.userHash)
+    }
+
+    private func authenticateXboxLive(msalAccessToken: String) async throws -> XBLAuthResult {
         let payload: [String: Any] = [
             "Properties": [
                 "AuthMethod": "RPS",
@@ -249,10 +465,12 @@ final class XboxAuthManager: @unchecked Sendable {
         else {
             throw XboxAuthError.decodingError("Missing Token from user.auth.xboxlive.com")
         }
-        return token
+        let xui = ((json["DisplayClaims"] as? [String: Any])?["xui"] as? [[String: Any]])?.first
+        let uhs = xui?["uhs"] as? String
+        return XBLAuthResult(token: token, userHash: uhs)
     }
 
-    private func authorizeXSTS(xblUserToken: String, relyingParty: String) async throws -> String {
+    private func authorizeXSTS(xblUserToken: String, relyingParty: String) async throws -> XSTSAuthResult {
         let payload: [String: Any] = [
             "Properties": [
                 "SandboxId": "RETAIL",
@@ -277,7 +495,16 @@ final class XboxAuthManager: @unchecked Sendable {
         else {
             throw XboxAuthError.decodingError("Missing Token from xsts.auth.xboxlive.com")
         }
-        return token
+        let xui = ((json["DisplayClaims"] as? [String: Any])?["xui"] as? [[String: Any]])?.first
+        let xuid = (xui?["xid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let gamertag = (xui?["gtg"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let uhs = (xui?["uhs"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return XSTSAuthResult(
+            token: token,
+            xuid: (xuid?.isEmpty == false) ? xuid : nil,
+            gamertag: (gamertag?.isEmpty == false) ? gamertag : nil,
+            userHash: (uhs?.isEmpty == false) ? uhs : nil
+        )
     }
 
     private func loginXHome(gssvToken: String) async throws -> XboxStreamingSessionAuth {

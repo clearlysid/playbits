@@ -24,45 +24,81 @@ final class PlayStationStreamSource: StreamSource {
 
     var isAvailable: Bool { true }
     var statusText: String {
-        psnAuth.isSignedIn ? "PSN Signed In (Internet + LAN)" : "PlayStation Remote Play (libchiaki)"
+        let count = psnAuth.accounts.count
+        if count > 1 {
+            return "PSN Signed In (\(count) accounts)"
+        } else if count == 1 {
+            return "PSN Signed In (Internet + LAN)"
+        }
+        return "PlayStation Remote Play (libchiaki)"
     }
 
     func fetchConsoles() async throws -> [StreamConsole] {
         var stored = store.load()
+        let signedInAccounts = psnAuth.accounts
 
-        // If signed in to PSN, discover PS5 & PS4 consoles associated with the PSN account
-        if psnAuth.isSignedIn {
-            let tokens = try await psnAuth.getValidTokens()
-            let remoteDevices = listPSNDevices(accessToken: tokens.accessToken)
-            for dev in remoteDevices {
-                if let idx = stored.firstIndex(where: { $0.duidHex == dev.duidHex }) {
-                    if stored[idx].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        stored[idx].name = dev.name
+        // Discover PS5 & PS4 consoles across all signed-in PSN accounts
+        var firstAccountError: Error?
+        var anyAccountSucceeded = false
+        for account in signedInAccounts {
+            do {
+                let tokens = try await psnAuth.getValidTokens(forAccountId: account.psnAccountIdBase64)
+                let remoteDevices = listPSNDevices(accessToken: tokens.accessToken)
+                anyAccountSucceeded = true
+                for dev in remoteDevices {
+                    if let idx = stored.firstIndex(where: {
+                        $0.duidHex == dev.duidHex &&
+                        ($0.psnAccountIdBase64 == tokens.psnAccountIdBase64 || $0.psnAccountIdBase64.isEmpty)
+                    }) {
+                        if stored[idx].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            stored[idx].name = dev.name
+                        }
+                        stored[idx].psnAccountIdBase64 = tokens.psnAccountIdBase64
+                    } else {
+                        stored.append(RegisteredPlayStationConsole(
+                            name: dev.name,
+                            host: "PSN Internet",
+                            duidHex: dev.duidHex,
+                            isPS5: dev.isPS5,
+                            psnAccountIdBase64: tokens.psnAccountIdBase64,
+                            registKeyHex: "",
+                            morningBase64: ""
+                        ))
                     }
-                    stored[idx].psnAccountIdBase64 = tokens.psnAccountIdBase64
-                } else {
-                    stored.append(RegisteredPlayStationConsole(
-                        name: dev.name,
-                        host: "PSN Internet",
-                        duidHex: dev.duidHex,
-                        isPS5: dev.isPS5,
-                        psnAccountIdBase64: tokens.psnAccountIdBase64,
-                        registKeyHex: "",
-                        morningBase64: ""
-                    ))
+                }
+            } catch {
+                if firstAccountError == nil {
+                    firstAccountError = error
                 }
             }
-            store.save(stored)
         }
 
+        if anyAccountSucceeded {
+            store.save(stored)
+        } else if let firstAccountError, stored.isEmpty {
+            throw firstAccountError
+        }
+
+        let accountsById = Dictionary(uniqueKeysWithValues: psnAuth.accounts.map { ($0.psnAccountIdBase64, $0) })
         return stored.map { reg in
-            StreamConsole(
+            let owner = accountsById[reg.psnAccountIdBase64]
+            let subtitle: String
+            if reg.duidHex != nil {
+                if let owner, signedInAccounts.count > 1 || owner.onlineId != nil {
+                    subtitle = "Internet (RUDP) · \(owner.displayName)"
+                } else {
+                    subtitle = "Internet (RUDP)"
+                }
+            } else {
+                subtitle = reg.host
+            }
+            return StreamConsole(
                 id: reg.id,
                 name: reg.name,
                 model: reg.isPS5 ? "PlayStation 5" : "PlayStation 4",
                 platform: .playstation,
                 powerState: reg.duidHex != nil ? "PSN Remote" : "LAN Ready",
-                subtitle: reg.duidHex != nil ? "Internet (RUDP)" : reg.host
+                subtitle: subtitle
             )
         }
     }
@@ -72,7 +108,7 @@ final class PlayStationStreamSource: StreamSource {
             name: console.name,
             host: console.subtitle,
             isPS5: true,
-            psnAccountIdBase64: psnAuth.loadTokens()?.psnAccountIdBase64 ?? "",
+            psnAccountIdBase64: "",
             registKeyHex: "",
             morningBase64: ""
         )

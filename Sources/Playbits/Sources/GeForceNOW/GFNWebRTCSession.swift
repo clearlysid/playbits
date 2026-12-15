@@ -75,20 +75,27 @@ final class GFNWebRTCSession: NSObject, StreamSession {
     private let streamFps = 60
     private let maxBitrateKbps = 50_000
 
-    init(console: StreamConsole, game: GFNGame) {
+    private let accountId: String
+
+    init(console: StreamConsole, game: GFNGame, accountId: String) {
         self.console = console
         self.game = game
+        self.accountId = accountId
         super.init()
     }
 
     func start() {
         isStopped = false
+        guard !accountId.isEmpty, GFNAuthManager.shared.account(forAccountId: accountId) != nil else {
+            emitState(.failed("Sign in to the GeForce NOW account to launch \(game.title)"))
+            return
+        }
         emitState(.connecting("Authenticating with NVIDIA…"))
 
         connectTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let jwt = try await GFNAuthManager.shared.validGfnJwt()
+                let jwt = try await GFNAuthManager.shared.validGfnJwt(forAccountId: self.accountId)
                 guard !Task.isCancelled, !self.isStopped else { return }
                 self.gfnJwt = jwt
 

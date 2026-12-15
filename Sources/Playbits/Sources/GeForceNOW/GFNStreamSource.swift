@@ -1,53 +1,59 @@
 import Foundation
 
 /// StreamSource for NVIDIA GeForce NOW cloud streaming.
-/// Surfaces a "GeForce NOW" card on the home screen when signed in; selecting it opens the
-/// GFN game library picker, and picking a game creates a `GFNWebRTCSession`.
+/// Surfaces one "GeForce NOW" card per signed-in NVIDIA account on the home screen;
+/// selecting a card opens the GFN game library picker scoped to that account, and picking a game
+/// creates a `GFNWebRTCSession` authenticated with that account.
 final class GFNStreamSource: StreamSource {
     let platform: ConsolePlatform = .geforceNow
     let auth = GFNAuthManager.shared
-
-    static let hubConsoleId = "gfn-hub"
 
     var isAvailable: Bool {
         auth.isSignedIn
     }
 
     var statusText: String {
-        if let user = auth.currentUserName {
-            return "Signed in as \(user)"
+        let accounts = auth.accounts
+        if accounts.count > 1 {
+            return "Signed in (\(accounts.count) accounts)"
+        } else if let first = accounts.first {
+            return "Signed in as \(first.displayName)"
         }
-        return auth.isSignedIn ? "Signed in" : "Not signed in"
+        return "Not signed in"
     }
 
     func fetchConsoles() async throws -> [StreamConsole] {
-        guard auth.isSignedIn else { return [] }
-        let userLabel = auth.currentUserName ?? "NVIDIA Cloud"
-        return [
+        let accounts = auth.accounts
+        guard !accounts.isEmpty else { return [] }
+        return accounts.map { account in
             StreamConsole(
-                id: Self.hubConsoleId,
-                name: "GeForce NOW",
+                id: "gfn-hub:\(account.accountId)",
+                name: account.cardDisplayName,
                 model: "Cloud Gaming",
                 platform: .geforceNow,
                 powerState: "Ready",
-                subtitle: userLabel
+                subtitle: account.displayName,
+                accountId: account.accountId
             )
-        ]
+        }
     }
 
     func createSession(for console: StreamConsole) -> StreamSession {
-        fatalError("Use createSession(forGame:) to launch a GeForce NOW title.")
+        fatalError("Use createSession(forGame:accountId:) to launch a GeForce NOW title.")
     }
 
-    func createSession(forGame game: GFNGame) -> StreamSession {
+    func createSession(forGame game: GFNGame, accountId: String) -> StreamSession {
+        let ownerLabel = auth.account(forAccountId: accountId)?.displayName
+        let subtitle = ownerLabel.map { "\(game.storeLabel) · \($0)" } ?? game.storeLabel
         let console = StreamConsole(
-            id: "gfn-\(game.id)",
+            id: "gfn-\(accountId)-\(game.id)",
             name: game.title,
             model: "GeForce NOW · \(game.storeLabel)",
             platform: .geforceNow,
             powerState: "Ready",
-            subtitle: game.storeLabel
+            subtitle: subtitle,
+            accountId: accountId
         )
-        return GFNWebRTCSession(console: console, game: game)
+        return GFNWebRTCSession(console: console, game: game, accountId: accountId)
     }
 }
