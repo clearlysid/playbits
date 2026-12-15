@@ -41,13 +41,19 @@ Requires **macOS 15+**, **Xcode 16+**, and **Homebrew**.
 open Playbits.app
 ```
 
+Or open the generated Xcode project directly:
+
+```bash
+xcodegen generate
+open Playbits.xcodeproj
+```
+
 ### iPadOS
 
 ```bash
 ./scripts/setup-deps.sh --ios
-swift package resolve
-PLAYBITS_DEV_TEAM="YOUR_TEAM_ID" python3 iOS/generate_xcodeproj.py
-xcodebuild -project Playbits.xcodeproj -scheme Playbits -destination 'generic/platform=iOS' -derivedDataPath .build-ios -allowProvisioningUpdates build
+PLAYBITS_DEV_TEAM="YOUR_TEAM_ID" xcodegen generate
+xcodebuild -project Playbits.xcodeproj -scheme Playbits-iOS -destination 'generic/platform=iOS' -derivedDataPath .build-ios -allowProvisioningUpdates build
 ```
 
 Then install to a connected iPad:

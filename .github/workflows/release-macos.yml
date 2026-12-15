@@ -1,0 +1,154 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Sign, Notarize & Release (macOS)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: version
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies and build libchiaki
+        run: ./scripts/setup-deps.sh
+
+      - name: Import Developer ID certificate
+        id: signing
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          CODESIGN_IDENTITY_OVERRIDE: ${{ secrets.CODESIGN_IDENTITY }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          CERT_PATH="$RUNNER_TEMP/certificate.p12"
+
+          echo -n "$MACOS_CERTIFICATE_P12" | base64 --decode -o "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_PATH"
+
+          if [[ -n "$CODESIGN_IDENTITY_OVERRIDE" ]]; then
+            IDENTITY="$CODESIGN_IDENTITY_OVERRIDE"
+          else
+            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
+              | grep 'Developer ID Application' \
+              | head -n 1 \
+              | sed -E 's/.*"([^"]+)".*/\1/')"
+          fi
+
+          if [[ -z "$IDENTITY" ]]; then
+            echo "::error::Could not find a Developer ID Application signing identity in the imported certificate."
+            exit 1
+          fi
+
+          echo "identity=${IDENTITY}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and sign Playbits.app
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+          SPARKLE_PUBLIC_ED_KEY: ${{ secrets.SPARKLE_PUBLIC_ED_KEY }}
+          CODESIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
+        run: |
+          ./build-app.sh release
+          PUB_KEY="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' Playbits.app/Contents/Info.plist || true)"
+          if [[ -z "$PUB_KEY" ]]; then
+            echo "::error::SUPublicEDKey is empty. Set the SPARKLE_PUBLIC_ED_KEY secret or configure a default in build-app.sh."
+            exit 1
+          fi
+
+      - name: Notarize and staple Playbits.app
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          NOTARIZE_ZIP="$RUNNER_TEMP/Playbits-notarize.zip"
+          ditto -c -k --keepParent Playbits.app "$NOTARIZE_ZIP"
+
+          xcrun notarytool submit "$NOTARIZE_ZIP" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --wait
+
+          rm -f "$NOTARIZE_ZIP"
+
+          xcrun stapler staple Playbits.app
+          xcrun stapler validate Playbits.app
+          spctl --assess --type execute --verbose=4 Playbits.app
+
+      - name: Package Playbits archive and generate appcast.xml
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          SPARKLE_PRIVATE_ED_KEY: ${{ secrets.SPARKLE_PRIVATE_ED_KEY }}
+        run: |
+          mkdir -p release-artifacts
+          ARCHIVE="release-artifacts/Playbits-${VERSION}.zip"
+          ditto -c -k --keepParent Playbits.app "$ARCHIVE"
+
+          # Preserve previous appcast entries if a prior release exists
+          curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/appcast.xml" \
+            -o release-artifacts/appcast.xml || true
+
+          GENERATE_APPCAST=".build-macos/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast"
+          if [[ ! -x "$GENERATE_APPCAST" ]]; then
+            GENERATE_APPCAST=".build/artifacts/sparkle/Sparkle/bin/generate_appcast"
+          fi
+          if [[ ! -x "$GENERATE_APPCAST" ]]; then
+            echo "::error::Sparkle generate_appcast binary not found."
+            exit 1
+          fi
+
+          printf '%s' "$SPARKLE_PRIVATE_ED_KEY" | \
+            "$GENERATE_APPCAST" \
+              --ed-key-file - \
+              --download-url-prefix "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/" \
+              --link "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" \
+              release-artifacts
+
+          cat release-artifacts/appcast.xml
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh release create "$TAG" \
+            "release-artifacts/Playbits-${VERSION}.zip" \
+            "release-artifacts/appcast.xml" \
+            --title "Playbits ${VERSION}" \
+            --generate-notes
+
+      - name: Clean up signing keychain
+        if: always()
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          if [[ -f "$KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi

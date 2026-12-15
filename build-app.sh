@@ -5,80 +5,65 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
 CONFIG="${1:-debug}"
+VERSION="${VERSION:-1.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-1}"
+SPARKLE_PUBLIC_ED_KEY="${SPARKLE_PUBLIC_ED_KEY:-}"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+
 if [[ "$CONFIG" == "release" ]]; then
-    swift build -c release
-    BUILD_DIR="$SCRIPT_DIR/.build/release"
+    XCODE_CONFIG="Release"
 else
-    swift build
-    BUILD_DIR="$SCRIPT_DIR/.build/debug"
+    XCODE_CONFIG="Debug"
 fi
 
+# Generate Playbits.xcodeproj from project.yml
+SPARKLE_PUBLIC_ED_KEY="$SPARKLE_PUBLIC_ED_KEY" PLAYBITS_DEV_TEAM="${PLAYBITS_DEV_TEAM:-}" xcodegen generate
+
+xcodebuild \
+    -project Playbits.xcodeproj \
+    -scheme Playbits \
+    -configuration "$XCODE_CONFIG" \
+    -destination 'platform=macOS' \
+    -derivedDataPath .build-macos \
+    MARKETING_VERSION="$VERSION" \
+    CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+    SPARKLE_PUBLIC_ED_KEY="$SPARKLE_PUBLIC_ED_KEY" \
+    build
+
+BUILT_APP="$SCRIPT_DIR/.build-macos/Build/Products/$XCODE_CONFIG/Playbits.app"
 APP_DIR="$SCRIPT_DIR/Playbits.app"
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS"
-mkdir -p "$APP_DIR/Contents/Frameworks"
-mkdir -p "$APP_DIR/Contents/Resources"
+cp -a "$BUILT_APP" "$APP_DIR"
 
-cp "$BUILD_DIR/Playbits" "$APP_DIR/Contents/MacOS/Playbits"
-cp -R "$BUILD_DIR/WebRTC.framework" "$APP_DIR/Contents/Frameworks/WebRTC.framework"
-cp -R "$BUILD_DIR/Playbits_Playbits.bundle" "$APP_DIR/Contents/Resources/Playbits_Playbits.bundle"
-cp "$SCRIPT_DIR/Sources/Playbits/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+if [[ -n "$CODESIGN_IDENTITY" ]]; then
+    echo "Signing $APP_DIR with Developer ID: $CODESIGN_IDENTITY"
+    SIGN_ARGS=(--force --options runtime --timestamp --sign "$CODESIGN_IDENTITY")
 
-# Bundle non-system (Homebrew) dylibs so Playbits.app runs on any Apple Silicon Mac
-bundle_dylibs() {
-    local target="$1"
-    local deps dep name dest
-    deps="$(otool -L "$target" | tail -n +2 | awk '{print $1}' | grep '^/opt/homebrew/' || true)"
-    for dep in $deps; do
-        name="$(basename "$dep")"
-        dest="$APP_DIR/Contents/Frameworks/$name"
-        install_name_tool -change "$dep" "@rpath/$name" "$target"
-        if [[ ! -f "$dest" ]]; then
-            cp -L "$dep" "$dest"
-            chmod 755 "$dest"
-            install_name_tool -id "@rpath/$name" "$dest"
-            bundle_dylibs "$dest"
-        fi
+    # Sign bundled Homebrew dylibs
+    for dylib in "$APP_DIR/Contents/Frameworks"/*.dylib; do
+        [[ -e "$dylib" ]] || continue
+        codesign "${SIGN_ARGS[@]}" "$dylib"
     done
-}
-bundle_dylibs "$APP_DIR/Contents/MacOS/Playbits"
 
-cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleDevelopmentRegion</key>
-    <string>en</string>
-    <key>CFBundleDisplayName</key>
-    <string>Playbits</string>
-    <key>CFBundleExecutable</key>
-    <string>Playbits</string>
-    <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
-    <key>CFBundleIdentifier</key>
-    <string>play.bits.dev</string>
-    <key>CFBundleInfoDictionaryVersion</key>
-    <string>6.0</string>
-    <key>CFBundleName</key>
-    <string>Playbits</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>15.0</string>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-    <key>NSSupportsAutomaticGraphicsSwitching</key>
-    <true/>
-</dict>
-</plist>
-EOF
+    # Sign WebRTC.framework
+    codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/Frameworks/WebRTC.framework"
 
-# Ad-hoc codesign so macOS LaunchServices & Gatekeeper treat it cleanly
-codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || true
+    # Sign Sparkle.framework inside-out (XPCs, Autoupdate, Updater.app, then framework)
+    SPARKLE_FW="$APP_DIR/Contents/Frameworks/Sparkle.framework"
+    for xpc in "$SPARKLE_FW/Versions/B/XPCServices"/*.xpc; do
+        [[ -e "$xpc" ]] || continue
+        codesign "${SIGN_ARGS[@]}" "$xpc"
+    done
+    codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW/Versions/B/Autoupdate"
+    codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW/Versions/B/Updater.app"
+    codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW"
 
-echo "Built $APP_DIR (bundle id: play.bits.dev)"
+    # Sign the app bundle itself
+    codesign "${SIGN_ARGS[@]}" "$APP_DIR"
+    codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+else
+    # Ad-hoc codesign so macOS LaunchServices & Gatekeeper treat it cleanly
+    codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || true
+fi
+
+echo "Built $APP_DIR (bundle id: play.bits.dev, version: ${VERSION} (${BUILD_NUMBER}))"

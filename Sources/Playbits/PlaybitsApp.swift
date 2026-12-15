@@ -1,17 +1,53 @@
 #if os(macOS)
 import AppKit
+import Combine
+import Sparkle
 #elseif os(iOS)
 import AVFoundation
 import UIKit
 #endif
 import SwiftUI
 
+#if os(macOS)
+private final class CheckForUpdatesViewModel: ObservableObject {
+    @Published var canCheckForUpdates = false
+
+    init(updater: SPUUpdater) {
+        updater.publisher(for: \.canCheckForUpdates)
+            .assign(to: &$canCheckForUpdates)
+    }
+}
+
+private struct CheckForUpdatesView: View {
+    @ObservedObject private var checkForUpdatesViewModel: CheckForUpdatesViewModel
+    private let updater: SPUUpdater
+
+    init(updater: SPUUpdater) {
+        self.updater = updater
+        self.checkForUpdatesViewModel = CheckForUpdatesViewModel(updater: updater)
+    }
+
+    var body: some View {
+        Button("Check for Updates…", action: updater.checkForUpdates)
+            .disabled(!checkForUpdatesViewModel.canCheckForUpdates)
+    }
+}
+#endif
+
 @main
 struct PlaybitsApp: App {
     @StateObject private var appState = AppState()
+    #if os(macOS)
+    private let updaterController: SPUStandardUpdaterController
+    #endif
 
     init() {
         #if os(macOS)
+        updaterController = SPUStandardUpdaterController(
+            startingUpdater: Bundle.main.bundleURL.pathExtension == "app",
+            updaterDelegate: nil,
+            userDriverDelegate: nil
+        )
         NSApplication.shared.setActivationPolicy(.regular)
         if let iconURL = PlaybitsResources.bundle.url(forResource: "AppIcon", withExtension: "png"),
            let iconImage = NSImage(contentsOf: iconURL) {
@@ -34,6 +70,9 @@ struct PlaybitsApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
+            CommandGroup(after: .appInfo) {
+                CheckForUpdatesView(updater: updaterController.updater)
+            }
             CommandGroup(after: .appSettings) {
                 Button("Open Credentials & Data Folder…") {
                     PlaybitsStorage.openDataFolderInFinder()

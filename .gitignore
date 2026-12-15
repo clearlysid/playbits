@@ -1,5 +1,6 @@
 # SwiftPM & Xcode build outputs
 .build/
+.build-macos/
 .build-ios/
 .swiftpm/
 Playbits.app/

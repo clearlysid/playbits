@@ -17,7 +17,7 @@ for arg in "$@"; do
 done
 
 echo "==> Checking Homebrew dependencies..."
-brew install cmake ninja pkgconf openssl@3 opus protobuf nanopb json-c miniupnpc libevent nghttp2
+brew install xcodegen cmake ninja pkgconf openssl@3 opus protobuf nanopb json-c miniupnpc libevent nghttp2
 
 mkdir -p "$THIRD_PARTY"
 if [ ! -d "$THIRD_PARTY/chiaki-ng" ]; then

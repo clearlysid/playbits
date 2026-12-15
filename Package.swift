@@ -16,6 +16,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/stasel/WebRTC.git", branch: "latest"),
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.0.0"),
     ],
     targets: [
         .target(
@@ -59,6 +60,7 @@ let package = Package(
             name: "Playbits",
             dependencies: [
                 .product(name: "WebRTC", package: "WebRTC"),
+                .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS])),
                 "CChiaki",
             ],
             exclude: [
