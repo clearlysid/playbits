@@ -1,18 +1,35 @@
 # Playbits
 
-Native Swift + Metal game streaming client for **Xbox** and **PlayStation** on **macOS** and **iPadOS**.
+A game streaming app for Apple Platforms to stream Xbox, Playstation and (soon) Nvidia Geforce Now. Play = games, Bits = what you stream, gettit?
 
 ![Playbits Home Screen](screenshots/home.jpg)
 
 ## Features
 
-- **Xbox Remote Play** — Standalone native WebRTC streaming with direct IPv4 P2P (bypasses slow Teredo relays).
-- **PlayStation 4 & 5 Remote Play** — Powered by [`chiaki-ng`](https://github.com/streetpea/chiaki-ng) over PSN Internet (RUDP) or local LAN PIN.
-- **Metal + MetalFX** — Zero-copy VideoToolbox decoding with MetalFX spatial upscaling, debanding, and CAS sharpening (`Esc` during stream).
-- **Controller-First** — Full USB & Bluetooth gamepad navigation and CoreHaptics rumble.
-- **Portable Credentials** — Accounts and consoles live in `~/Library/Application Support/Playbits/` (`⌘⇧D`) and carry over across builds.
+- Xbox and Playstation Remote Play: over Wi-fi or Internet with your PSN/Xbox accounts.
+- Controller-first interface: with full USB, Bluetooth and haptics support.
+- Best-in-class video quality: on-device spatial upscaling, de-banding, sharpening via Metal + MetalFX.
 
-## Dev Setup
+## Motivation
+
+I made this to play GTA VI on my friends' consoles since I don't own one, but it turned into an opportunity to learn about game streaming, on-device media quality improvements and to design a controller-first UI -- so I decided to have fun with it.
+
+> ...but don't Sony, Microsoft, etc already have apps...
+
+Yes they do. Playbits is better for 2 reasons:
+1. it uncaps the quality limits that those apps impose and makes full use of your internet bandwidth
+2. it makes full use of your Apple Silicon to improve the quality as best as it can
+
+Here's a few things we've been using this for:
+1. Enjoying games we own across more devices
+2. Doing GTA sidequests for each other
+3. Helping friends stuck at at trickier sections of a game
+4. Make streaming over Discord easier (streaming from a PS/Xbox is clunky)
+
+Helps bring some of the social aspect back to gaming which I love.
+
+
+## Development Guide
 
 Requires **macOS 15+**, **Xcode 16+**, and **Homebrew**.
 
