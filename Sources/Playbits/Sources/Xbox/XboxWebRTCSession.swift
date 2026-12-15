@@ -1,3 +1,6 @@
+#if os(iOS)
+import AVFoundation
+#endif
 import CoreVideo
 import Foundation
 import WebRTC
@@ -17,6 +20,13 @@ final class XboxWebRTCSession: NSObject, StreamSession {
     private let workQueue = DispatchQueue(label: "com.playbits.xbox.session", qos: .userInteractive)
 
     private static let factory: RTCPeerConnectionFactory = {
+        #if os(iOS)
+        let audioConfig = RTCAudioSessionConfiguration.webRTC()
+        audioConfig.category = AVAudioSession.Category.playback.rawValue
+        audioConfig.categoryOptions = [.mixWithOthers]
+        audioConfig.mode = AVAudioSession.Mode.default.rawValue
+        RTCAudioSessionConfiguration.setWebRTC(audioConfig)
+        #endif
         RTCInitializeSSL()
         let encoderFactory = RTCDefaultVideoEncoderFactory()
         let decoderFactory = RTCDefaultVideoDecoderFactory()

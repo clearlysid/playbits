@@ -21,8 +21,12 @@ final class PlayStationSession: StreamSession {
     private var chiakiSession = ChiakiSession()
     private var opusDecoder = ChiakiOpusDecoder()
     private var holepunchSession: ChiakiHolepunchSession?
+    private var holepunchOwnedBySession = false
     private var sessionInitialized = false
     private var resolvedHost = ""
+    private let logLock = NSLock()
+    private var lastChiakiError: String? = nil
+    private let chiakiLogURL = PlaybitsStorage.fileURL("chiaki.log")
 
     private let decoder: VideoToolboxDecoder
     private let audioPlayer = PCMStreamAudioPlayer()
@@ -70,13 +74,48 @@ final class PlayStationSession: StreamSession {
 
     func start() {
         isStopped = false
+        logLock.lock()
+        lastChiakiError = nil
+        logLock.unlock()
+        try? "".write(to: chiakiLogURL, atomically: true, encoding: .utf8)
+
         playbits_chiaki_init_global()
-        chiaki_log_init(&chiakiLog, UInt32(CHIAKI_LOG_ERROR.rawValue | CHIAKI_LOG_WARNING.rawValue), nil, nil)
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let mask = UInt32(
+            CHIAKI_LOG_ERROR.rawValue |
+            CHIAKI_LOG_WARNING.rawValue |
+            CHIAKI_LOG_INFO.rawValue
+        )
+        chiaki_log_init(&chiakiLog, mask, { level, msgPtr, user in
+            guard let msgPtr, let user else { return }
+            let session = Unmanaged<PlayStationSession>.fromOpaque(user).takeUnretainedValue()
+            let msg = String(cString: msgPtr)
+            session.recordChiakiLog(level: level, message: msg)
+        }, selfPtr)
 
         connectTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             await self.connectSequence()
         }
+    }
+
+    private func recordChiakiLog(level: ChiakiLogLevel, message: String) {
+        let levelChar = String(UnicodeScalar(UInt8(chiaki_log_level_char(level))))
+        let line = "[\(levelChar)] \(message)\n"
+        logLock.lock()
+        if level == CHIAKI_LOG_ERROR {
+            lastChiakiError = message
+        }
+        if let data = line.data(using: .utf8) {
+            if let handle = try? FileHandle(forWritingTo: chiakiLogURL) {
+                handle.seekToEndOfFile()
+                handle.write(data)
+                try? handle.close()
+            } else {
+                try? data.write(to: chiakiLogURL)
+            }
+        }
+        logLock.unlock()
     }
 
     private func connectSequence() async {
@@ -195,12 +234,22 @@ final class PlayStationSession: StreamSession {
             }
         }
 
+        // Once passed to chiaki_session_init, libchiaki takes ownership of holepunch_session
+        // and calls chiaki_holepunch_session_fini on both init failure and chiaki_session_fini.
+        if activeHolepunch != nil {
+            holepunchOwnedBySession = true
+        }
+
         let initResult: ChiakiErrorCode = targetHost.withCString { hostPtr in
             connectInfo.host = hostPtr
             return chiaki_session_init(&chiakiSession, &connectInfo, &chiakiLog)
         }
 
         guard initResult == CHIAKI_ERR_SUCCESS else {
+            if holepunchOwnedBySession {
+                holepunchSession = nil
+                holepunchOwnedBySession = false
+            }
             let errText = String(cString: chiaki_error_string(initResult))
             emitState(.failed("libchiaki init failed: \(errText)"))
             return
@@ -271,11 +320,18 @@ final class PlayStationSession: StreamSession {
             chiaki_session_fini(&chiakiSession)
             chiaki_opus_decoder_fini(&opusDecoder)
             sessionInitialized = false
+            if holepunchOwnedBySession {
+                holepunchSession = nil
+                holepunchOwnedBySession = false
+            }
         }
 
         if let hp = holepunchSession {
-            chiaki_holepunch_session_fini(hp)
+            if !holepunchOwnedBySession {
+                chiaki_holepunch_session_fini(hp)
+            }
             holepunchSession = nil
+            holepunchOwnedBySession = false
         }
 
         emitState(.idle)
@@ -314,6 +370,16 @@ final class PlayStationSession: StreamSession {
         chiaki_session_set_controller_state(&chiakiSession, &cs)
     }
 
+    func submitLoginPIN(_ pin: String) {
+        guard sessionInitialized, !isStopped else { return }
+        let bytes = Array(pin.utf8)
+        guard !bytes.isEmpty else { return }
+        bytes.withUnsafeBufferPointer { ptr in
+            _ = chiaki_session_set_login_pin(&chiakiSession, ptr.baseAddress, ptr.count)
+        }
+        emitState(.connecting("Verifying login PIN…"))
+    }
+
     private func handleChiakiEvent(_ event: ChiakiEvent) {
         switch event.type {
         case CHIAKI_EVENT_CONNECTED:
@@ -339,11 +405,28 @@ final class PlayStationSession: StreamSession {
             DispatchQueue.main.async { [weak self] in
                 self?.onRumble?(rumble)
             }
+        case CHIAKI_EVENT_LOGIN_PIN_REQUEST:
+            emitState(.needsLoginPIN(pinIncorrect: event.login_pin_request.pin_incorrect))
         case CHIAKI_EVENT_QUIT:
             let reason = event.quit.reason
             if reason != CHIAKI_QUIT_REASON_STOPPED {
-                let text = String(cString: chiaki_quit_reason_string(reason))
+                var text = String(cString: chiaki_quit_reason_string(reason))
+                if let reasonStrPtr = event.quit.reason_str {
+                    let detail = String(cString: reasonStrPtr)
+                    if !detail.isEmpty {
+                        text += " (\(detail))"
+                    }
+                } else {
+                    logLock.lock()
+                    let errLine = lastChiakiError
+                    logLock.unlock()
+                    if let errLine, !errLine.isEmpty {
+                        text += " — \(errLine)"
+                    }
+                }
                 emitState(.failed(text))
+            } else if !isStopped {
+                emitState(.failed("Console closed the connection before stream started."))
             } else {
                 emitState(.idle)
             }

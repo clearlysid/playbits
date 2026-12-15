@@ -137,6 +137,7 @@ public struct StreamStats: Equatable, Sendable {
 public enum StreamConnectionState: Equatable, Sendable {
     case idle
     case connecting(String)
+    case needsLoginPIN(pinIncorrect: Bool)
     case connected
     case failed(String)
 
@@ -144,6 +145,7 @@ public enum StreamConnectionState: Equatable, Sendable {
         switch self {
         case .idle: return "Idle"
         case .connecting(let step): return step
+        case .needsLoginPIN(let incorrect): return incorrect ? "Incorrect PIN — try again" : "Enter PlayStation Login PIN"
         case .connected: return "Connected"
         case .failed(let message): return "Error: \(message)"
         }
@@ -160,6 +162,11 @@ public protocol StreamSession: AnyObject {
     func start()
     func stop()
     func updateGamepadState(_ state: GamepadState)
+    func submitLoginPIN(_ pin: String)
+}
+
+public extension StreamSession {
+    func submitLoginPIN(_ pin: String) {}
 }
 
 public protocol StreamSource: AnyObject {

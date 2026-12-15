@@ -3,6 +3,7 @@
 .build-ios/
 .swiftpm/
 Playbits.app/
+dist/
 Playbits.xcodeproj/
 *.xcresult
 *.xcuserstate

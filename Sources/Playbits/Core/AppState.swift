@@ -34,6 +34,8 @@ final class AppState: ObservableObject {
 
     @Published var activeConsole: StreamConsole? = nil
     @Published var connectionState: StreamConnectionState = .idle
+    @Published var hasEnteredStream = false
+    @Published var bootupSteps: [String] = []
     @Published var streamStats = StreamStats()
     @Published var filterSettings = MetalFilterSettings()
     @Published var showStreamHUD = false
@@ -44,6 +46,7 @@ final class AppState: ObservableObject {
     @Published var isXboxSignedIn = false
 
     let controllerManager = ControllerManager()
+    let keyboardMouseManager = KeyboardMouseInputManager()
 
     // Extensible registry of console streaming backends (100% standalone, no local server)
     private let xboxSource = XboxStreamSource()
@@ -56,8 +59,29 @@ final class AppState: ObservableObject {
     init() {
         isPSNSignedIn = playStationSource.psnAuth.isSignedIn
         isXboxSignedIn = xboxSource.auth.isSignedIn
+        controllerManager.keyboardMouse = keyboardMouseManager
+        keyboardMouseManager.onEscapePressed = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.activeConsole != nil else { return }
+                if self.hasEnteredStream {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        self.showStreamHUD.toggle()
+                    }
+                } else {
+                    withAnimation(.spring(response: 0.48, dampingFraction: 0.86)) {
+                        self.disconnect()
+                    }
+                }
+            }
+        }
         controllerManager.onNavAction = { [weak self] action in
             self?.handleNavAction(action)
+        }
+        controllerManager.onCancelHoldCompleted = { [weak self] in
+            guard let self, self.activeConsole != nil, !self.hasEnteredStream else { return }
+            withAnimation(.spring(response: 0.48, dampingFraction: 0.86)) {
+                self.disconnect()
+            }
         }
         controllerManager.onGamepadState = { [weak self] state in
             self?.activeSession?.updateGamepadState(state)
@@ -136,15 +160,50 @@ final class AppState: ObservableObject {
         }
 
         disconnect()
-        activeConsole = console
-        connectionState = .connecting("Starting \(console.name)…")
+        let initialStep = "Starting \(console.name)…"
+        withAnimation(.spring(response: 0.52, dampingFraction: 0.86)) {
+            activeConsole = console
+            hasEnteredStream = false
+            connectionState = .connecting(initialStep)
+            bootupSteps = [initialStep]
+        }
         streamStats = StreamStats()
         showStreamHUD = false
 
         let session = source.createSession(for: console)
         session.onStateChange = { [weak self] state in
             Task { @MainActor in
-                self?.connectionState = state
+                guard let self, self.activeSession === session else { return }
+                self.connectionState = state
+                switch state {
+                case .connecting(let step):
+                    if self.bootupSteps.last != step {
+                        withAnimation(.easeOut(duration: 0.28)) {
+                            self.bootupSteps.append(step)
+                        }
+                    }
+                case .needsLoginPIN:
+                    self.controllerManager.isStreaming = false
+                    self.controllerManager.isConnecting = !self.hasEnteredStream
+                case .connected:
+                    self.controllerManager.isConnecting = false
+                    self.controllerManager.isStreaming = true
+                    withAnimation(.easeInOut(duration: 0.45)) {
+                        self.hasEnteredStream = true
+                    }
+                case .failed:
+                    self.controllerManager.isStreaming = false
+                    self.controllerManager.isConnecting = !self.hasEnteredStream
+                case .idle:
+                    if self.activeConsole != nil {
+                        withAnimation(.spring(response: 0.48, dampingFraction: 0.86)) {
+                            self.disconnect()
+                        }
+                    } else {
+                        self.controllerManager.isStreaming = false
+                        self.controllerManager.isConnecting = false
+                    }
+                }
             }
         }
         session.onStatsUpdate = { [weak self] stats in
@@ -160,7 +219,8 @@ final class AppState: ObservableObject {
         }
 
         activeSession = session
-        controllerManager.isStreaming = true
+        controllerManager.isStreaming = false
+        controllerManager.isConnecting = true
         session.start()
     }
 
@@ -221,12 +281,22 @@ final class AppState: ObservableObject {
         await refreshConsoles()
     }
 
+    func submitLoginPIN(_ pin: String) {
+        let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        activeSession?.submitLoginPIN(trimmed)
+    }
+
     func disconnect() {
+        keyboardMouseManager.releaseMouseCapture()
         activeSession?.stop()
         activeSession = nil
         activeConsole = nil
+        hasEnteredStream = false
+        bootupSteps = []
         connectionState = .idle
         controllerManager.isStreaming = false
+        controllerManager.isConnecting = false
         showStreamHUD = false
     }
 
@@ -234,8 +304,10 @@ final class AppState: ObservableObject {
         let totalCards = consoles.count + 1 // Last card is "Add Console"
         switch action {
         case .left:
+            guard activeConsole == nil else { return }
             selectedIndex = (selectedIndex - 1 + totalCards) % totalCards
         case .right:
+            guard activeConsole == nil else { return }
             selectedIndex = (selectedIndex + 1) % totalCards
         case .confirm:
             guard activeConsole == nil else { return }

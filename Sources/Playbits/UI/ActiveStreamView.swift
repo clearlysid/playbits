@@ -2,6 +2,12 @@ import SwiftUI
 
 struct ActiveStreamView: View {
     @ObservedObject var appState: AppState
+    @ObservedObject var keyboardMouse: KeyboardMouseInputManager
+
+    init(appState: AppState) {
+        self.appState = appState
+        self.keyboardMouse = appState.keyboardMouseManager
+    }
 
     var body: some View {
         ZStack {
@@ -11,62 +17,77 @@ struct ActiveStreamView: View {
                 appState.attachRenderer(renderer)
             }
             .ignoresSafeArea()
+            .contentShape(Rectangle())
+            .onTapGesture {
+                #if os(macOS)
+                if appState.connectionState == .connected && !appState.showStreamHUD {
+                    keyboardMouse.captureMouse()
+                }
+                #endif
+            }
 
-            // Connecting / Error overlay
-            if case .connecting(let step) = appState.connectionState {
-                VStack(spacing: 16) {
-                    ProgressView()
-                        .controlSize(.large)
-                    Text(step)
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.white)
-                    Button("Cancel") {
-                        appState.disconnect()
+            // Reconnecting / Error overlay (only after initial stream entry; initial bootup is shown on ConsolePickerView)
+            if appState.hasEnteredStream {
+                if case .connecting(let step) = appState.connectionState {
+                    VStack(spacing: 16) {
+                        ProgressView()
+                            .controlSize(.large)
+                        Text(step)
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Button("Cancel") {
+                            appState.disconnect()
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.white)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
-                }
-                .padding(28)
-                .background(RoundedRectangle(cornerRadius: 18).fill(.black.opacity(0.75)))
-            } else if case .failed(let message) = appState.connectionState {
-                VStack(spacing: 14) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 36))
-                        .foregroundStyle(.orange)
-                    Text(message)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                    Button("Back to Consoles") {
-                        appState.disconnect()
+                    .padding(28)
+                    .background(RoundedRectangle(cornerRadius: 18).fill(.black.opacity(0.75)))
+                } else if case .failed(let message) = appState.connectionState {
+                    VStack(spacing: 14) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 36))
+                            .foregroundStyle(.orange)
+                        Text(message)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                        Button("Back to Consoles") {
+                            appState.disconnect()
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .padding(28)
+                    .background(RoundedRectangle(cornerRadius: 18).fill(.black.opacity(0.85)))
                 }
-                .padding(28)
-                .background(RoundedRectangle(cornerRadius: 18).fill(.black.opacity(0.85)))
             }
 
             // Compact top-right stats + HUD toggle bar
-            VStack {
-                HStack {
-                    if appState.connectionState == .connected {
-                        statsPill
+            if appState.hasEnteredStream {
+                VStack {
+                    HStack {
+                        if appState.connectionState == .connected {
+                            statsPill
+                        }
+                        Spacer()
+                        Button {
+                            if !appState.showStreamHUD {
+                                keyboardMouse.releaseMouseCapture()
+                            }
+                            appState.showStreamHUD.toggle()
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(9)
+                                .background(Circle().fill(.black.opacity(0.55)))
+                        }
+                        .buttonStyle(.plain)
+                        .help("MetalFX & Stream Settings (Esc)")
                     }
+                    .padding(16)
                     Spacer()
-                    Button {
-                        appState.showStreamHUD.toggle()
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(9)
-                            .background(Circle().fill(.black.opacity(0.55)))
-                    }
-                    .buttonStyle(.plain)
-                    .help("MetalFX & Stream Settings (Esc)")
                 }
-                .padding(16)
-                Spacer()
             }
 
             // Slide-over MetalFX & Filter HUD
@@ -104,6 +125,10 @@ struct ActiveStreamView: View {
             }
             Text(appState.filterSettings.useMetalFX ? "MetalFX" : "Metal")
                 .foregroundStyle(.cyan)
+            #if os(macOS)
+            Text(keyboardMouse.isMouseCaptured ? "Mouse Locked · Esc" : "Click to lock mouse")
+                .foregroundStyle(keyboardMouse.isMouseCaptured ? .white.opacity(0.65) : .white.opacity(0.85))
+            #endif
         }
         .font(.system(size: 12, weight: .medium, design: .monospaced))
         .foregroundStyle(.white.opacity(0.9))
@@ -158,6 +183,22 @@ struct ActiveStreamView: View {
                 value: $appState.filterSettings.brightness,
                 range: -0.25...0.25
             )
+
+            #if os(macOS)
+            Divider().opacity(0.25)
+
+            sliderRow(
+                title: "Mouse Sensitivity",
+                valueText: String(format: "%.1fx", keyboardMouse.mouseSensitivity),
+                value: $keyboardMouse.mouseSensitivity,
+                range: 0.2...3.0
+            )
+
+            Text("WASD Move · Mouse Aim · LMB/RMB RT/LT · Space/Shift A · C B · R X · F Y · Q/E LB/RB · Esc HUD")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.white.opacity(0.55))
+                .fixedSize(horizontal: false, vertical: true)
+            #endif
 
             if appState.streamStats.remoteAddress != "-" {
                 Text("Peer: \(appState.streamStats.remoteAddress)")

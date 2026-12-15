@@ -45,21 +45,28 @@ struct PlaybitsApp: App {
         WindowGroup("Playbits") {
             rootContent
                 .preferredColorScheme(.dark)
-                .statusBarHidden(appState.activeConsole != nil)
-                .persistentSystemOverlays(appState.activeConsole != nil ? .hidden : .automatic)
+                .statusBarHidden(appState.hasEnteredStream)
+                .persistentSystemOverlays(appState.hasEnteredStream ? .hidden : .automatic)
         }
         #endif
     }
 
     @ViewBuilder
     private var rootContent: some View {
-        if appState.activeConsole != nil {
-            ActiveStreamView(appState: appState)
-        } else {
-            ConsolePickerView(
-                appState: appState,
-                controllerManager: appState.controllerManager
-            )
+        ZStack {
+            if appState.activeConsole != nil {
+                ActiveStreamView(appState: appState)
+            }
+
+            if !appState.hasEnteredStream {
+                ConsolePickerView(
+                    appState: appState,
+                    controllerManager: appState.controllerManager
+                )
+                .transition(.opacity)
+                .zIndex(1)
+            }
         }
+        .animation(.easeInOut(duration: 0.45), value: appState.hasEnteredStream)
     }
 }

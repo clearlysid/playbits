@@ -17,9 +17,17 @@ enum ControllerNavAction {
 /// Drives both console-first UI navigation and 125Hz low-latency gameplay streaming + haptics.
 final class ControllerManager: ObservableObject {
     @Published private(set) var connectedControllerName: String? = nil
+    @Published private(set) var cancelHoldProgress: Double = 0.0
 
-    var isStreaming = false
+    var isStreaming = false {
+        didSet {
+            keyboardMouse?.isStreaming = isStreaming
+        }
+    }
+    var isConnecting = false
+    var keyboardMouse: KeyboardMouseInputManager?
     var onNavAction: ((ControllerNavAction) -> Void)?
+    var onCancelHoldCompleted: (() -> Void)?
     var onGamepadState: ((GamepadState) -> Void)?
 
     private var activeController: GCController?
@@ -29,6 +37,10 @@ final class ControllerManager: ObservableObject {
     private var lastStickNavTime: TimeInterval = 0
     private var prevMenuState = GamepadState.neutral
     private let stickDeadzone: Float = 0.12
+    private var bHoldStartTime: TimeInterval? = nil
+    private var bHoldTriggered = false
+    private var lastReportedCancelProgress: Double = 0.0
+    private let cancelHoldDuration: TimeInterval = 0.75
 
     init() {
         NotificationCenter.default.addObserver(
@@ -111,13 +123,67 @@ final class ControllerManager: ObservableObject {
     }
 
     private func pollTick() {
-        guard let gp = activeController?.extendedGamepad else { return }
-        let state = readState(from: gp)
+        let controllerState: GamepadState? = activeController?.extendedGamepad.map { readState(from: $0) }
 
         if isStreaming {
-            onGamepadState?(state)
+            resetCancelHoldIfNeeded()
+            let kmState = keyboardMouse?.sampleState() ?? .neutral
+            let merged: GamepadState
+            if let controllerState {
+                merged = GamepadState.merged(controllerState, kmState)
+            } else {
+                merged = kmState
+            }
+            onGamepadState?(merged)
+        } else if isConnecting {
+            if let controllerState {
+                handleConnectingHoldToCancel(state: controllerState)
+                prevMenuState = controllerState
+            } else {
+                resetCancelHoldIfNeeded()
+            }
+        } else if let controllerState {
+            resetCancelHoldIfNeeded()
+            handleMenuNavigation(state: controllerState)
         } else {
-            handleMenuNavigation(state: state)
+            resetCancelHoldIfNeeded()
+        }
+    }
+
+    private func handleConnectingHoldToCancel(state: GamepadState) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if state.b {
+            if bHoldStartTime == nil {
+                bHoldStartTime = now
+                bHoldTriggered = false
+            }
+            let elapsed = now - (bHoldStartTime ?? now)
+            let progress = min(1.0, max(0.0, elapsed / cancelHoldDuration))
+            if abs(progress - lastReportedCancelProgress) >= 0.015 || progress >= 1.0 {
+                lastReportedCancelProgress = progress
+                DispatchQueue.main.async { [weak self] in
+                    self?.cancelHoldProgress = progress
+                }
+            }
+            if progress >= 1.0 && !bHoldTriggered {
+                bHoldTriggered = true
+                DispatchQueue.main.async { [weak self] in
+                    self?.onCancelHoldCompleted?()
+                }
+            }
+        } else {
+            resetCancelHoldIfNeeded()
+        }
+    }
+
+    private func resetCancelHoldIfNeeded() {
+        bHoldStartTime = nil
+        bHoldTriggered = false
+        if lastReportedCancelProgress != 0.0 {
+            lastReportedCancelProgress = 0.0
+            DispatchQueue.main.async { [weak self] in
+                self?.cancelHoldProgress = 0.0
+            }
         }
     }
 

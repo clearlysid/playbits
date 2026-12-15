@@ -24,6 +24,25 @@ cp -R "$BUILD_DIR/WebRTC.framework" "$APP_DIR/Contents/Frameworks/WebRTC.framewo
 cp -R "$BUILD_DIR/Playbits_Playbits.bundle" "$APP_DIR/Contents/Resources/Playbits_Playbits.bundle"
 cp "$SCRIPT_DIR/Sources/Playbits/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
+# Bundle non-system (Homebrew) dylibs so Playbits.app runs on any Apple Silicon Mac
+bundle_dylibs() {
+    local target="$1"
+    local deps dep name dest
+    deps="$(otool -L "$target" | tail -n +2 | awk '{print $1}' | grep '^/opt/homebrew/' || true)"
+    for dep in $deps; do
+        name="$(basename "$dep")"
+        dest="$APP_DIR/Contents/Frameworks/$name"
+        install_name_tool -change "$dep" "@rpath/$name" "$target"
+        if [[ ! -f "$dest" ]]; then
+            cp -L "$dep" "$dest"
+            chmod 755 "$dest"
+            install_name_tool -id "@rpath/$name" "$dest"
+            bundle_dylibs "$dest"
+        fi
+    done
+}
+bundle_dylibs "$APP_DIR/Contents/MacOS/Playbits"
+
 cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
