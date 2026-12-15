@@ -1,32 +1,31 @@
 # Playbits
 
-A game streaming app for Apple Platforms to stream Xbox, Playstation and (soon) Nvidia Geforce Now. Play = games, Bits = what you stream, gettit?
+A game streaming app for Apple Platforms to stream Xbox, Playstation and (soon) Nvidia Geforce Now.
+
+> Play = games, Bits = 0s & 1s we stream, gettit?
 
 ![Playbits Home Screen](screenshots/home.jpg)
 
-## Features
-
-- Xbox and Playstation Remote Play: over Wi-fi or Internet with your PSN/Xbox accounts.
-- Controller-first interface: with full USB, Bluetooth and haptics support.
-- Best-in-class video quality: on-device spatial upscaling, de-banding, sharpening via Metal + MetalFX.
+- Remote Play for your Xbox/Playstation over Wi-fi/Internet via your accounts.
+- Controller-first interface with full USB, Bluetooth and haptics support.
+- Best-in-class Video Quality. Apple Silicon-powered spatial upscaling, de-banding and sharpening.
 
 ## Motivation
 
-I made this to play GTA VI on my friends' consoles since I don't own one, but it turned into an opportunity to learn about game streaming, on-device media quality improvements and to design a controller-first UI -- so I decided to have fun with it.
+I built this to play GTA VI on my friends' consoles since I don't own one. Ended up learning about game streaming, improving media quality on-device and designing a controller-first UI.
 
-> ...but don't Sony, Microsoft, etc already have apps...
+> ...but don't Sony, Microsoft, etc already have apps... ?
 
 Yes they do. Playbits is better for 2 reasons:
 1. it uncaps the quality limits that those apps impose and makes full use of your internet bandwidth
 2. it makes full use of your Apple Silicon to improve the quality as best as it can
 
-Here's a few things we've been using this for:
-1. Enjoying games we own across more devices
-2. Doing GTA sidequests for each other
-3. Helping friends stuck at at trickier sections of a game
-4. Make streaming over Discord easier (streaming from a PS/Xbox is clunky)
+My and my friends have been using this for:
+1. enjoying our games across more devices
+2. Doing sidequests or helping out each other when stuck
+3. stream over Discord easily (discord on PS/Xbox is clunky)
 
-Helps bring some of the social aspect back to gaming which I love.
+This project helps bring some of the social aspect back to gaming, which I love!
 
 
 ## Development Guide
@@ -61,6 +60,11 @@ make ipad-install DEVICE="<DEVICE_UDID>" PLAYBITS_DEV_TEAM="YOUR_TEAM_ID"
 Tip: save `PLAYBITS_DEV_TEAM` and `DEVICE` in a gitignored `local.mk` file so you can just run `make ipad-install`.
 
 > Maintainers rebuilding `CChiaki.xcframework` from source can run `./scripts/build-chiaki-xcframework.sh --rebuild`.
+
+## Prior Art
+
+- [unknownskl/xbox-xcloud-player](https://github.com/unknownskl/xbox-xcloud-player)
+- [chiaki-ng](https://github.com/chiaki-ng/chiaki-ng)
 
 ## License
 
