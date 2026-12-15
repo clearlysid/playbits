@@ -48,6 +48,7 @@ enum PlaybitsStorage {
             "playstation.json",
             "gfn_accounts.json",
             "gfn_auth.json",
+            "cf_turn.json",
         ]
         for name in filenames {
             let dest = dir.appendingPathComponent(name)

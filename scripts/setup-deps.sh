@@ -26,8 +26,14 @@ if [ ! -d "$THIRD_PARTY/chiaki-ng" ]; then
         https://github.com/streetpea/chiaki-ng.git "$THIRD_PARTY/chiaki-ng"
 fi
 
+if [ ! -f "$THIRD_PARTY/chiaki-ng/lib/src/remote/turn_proxy.c" ] && [ -f "$SCRIPT_DIR/patches/chiaki-ng-turn-relay.patch" ]; then
+    echo "==> Applying Playbits TURN relay patch to chiaki-ng..."
+    git -C "$THIRD_PARTY/chiaki-ng" apply "$SCRIPT_DIR/patches/chiaki-ng-turn-relay.patch"
+fi
+
 echo "==> Building libchiaki for macOS..."
 cd "$THIRD_PARTY/chiaki-ng"
+BREW_PREFIX="$(brew --prefix)"
 OPENSSL_ROOT="$(brew --prefix openssl@3)"
 cmake -S . -B build -G Ninja \
     -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT" \
@@ -36,8 +42,15 @@ cmake -S . -B build -G Ninja \
     -DCHIAKI_ENABLE_CLI=OFF \
     -DCHIAKI_ENABLE_TESTS=OFF \
     -DCHIAKI_ENABLE_FFMPEG_DECODER=OFF \
+    -DCHIAKI_ENABLE_SETSU=OFF \
+    -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF \
+    -DCHIAKI_ENABLE_STEAM_SHORTCUT=OFF \
     -DCHIAKI_ENABLE_RUDP=ON \
     -DCHIAKI_LIB_ENABLE_OPUS=ON
+# Ensure OpenSSL 3 headers precede Homebrew's default include dir (avoids OpenSSL 4 header mismatch)
+if [ -f build/build.ninja ]; then
+    sed -i '' "s|-isystem $OPENSSL_ROOT/include||g; s|-I$BREW_PREFIX/include|-I$OPENSSL_ROOT/include -I$BREW_PREFIX/include|g" build/build.ninja
+fi
 cmake --build build --target chiaki-lib
 
 if [ "$BUILD_IOS" -eq 1 ]; then

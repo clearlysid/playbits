@@ -304,9 +304,9 @@ struct ConsolePickerView: View {
                 }
                 .padding(.top, 4)
             } else {
-                let visibleSteps = Array(appState.bootupSteps.suffix(4))
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(visibleSteps.enumerated()), id: \.element) { idx, step in
+                let visibleSteps = Array(appState.bootupSteps.suffix(5))
+                VStack(alignment: .leading, spacing: 9) {
+                    ForEach(Array(visibleSteps.enumerated()), id: \.offset) { idx, step in
                         let isCurrent = idx == visibleSteps.count - 1
                         HStack(spacing: 10) {
                             if isCurrent {

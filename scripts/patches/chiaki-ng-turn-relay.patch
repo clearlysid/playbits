@@ -1,0 +1,1054 @@
+diff --git a/lib/CMakeLists.txt b/lib/CMakeLists.txt
+index ba0a79b..2827bfc 100644
+--- a/lib/CMakeLists.txt
++++ b/lib/CMakeLists.txt
+@@ -1,3 +1,4 @@
++include_directories(BEFORE "/opt/homebrew/opt/openssl@3/include")
+ 
+ set(HEADER_FILES
+ 		include/chiaki/session.h
+@@ -88,6 +89,7 @@ set(SOURCE_FILES
+ 		src/aia.c
+ 		src/aia.h
+ 		src/remote/holepunch.c
++		src/remote/turn_proxy.c
+ 		src/remote/rudp.c
+ 		src/remote/rudpsendbuffer.c)
+ 
+@@ -225,3 +227,4 @@ if(CHIAKI_ENABLE_TESTS)
+ 	add_executable(holepunch-test include/chiaki/remote/holepunch.h src/remote/holepunch-test.c)
+ 	target_link_libraries(holepunch-test chiaki-lib)
+ endif()
++target_include_directories(chiaki-lib BEFORE PRIVATE "/opt/homebrew/opt/openssl@3/include")
+diff --git a/lib/include/chiaki/remote/holepunch.h b/lib/include/chiaki/remote/holepunch.h
+index c7cc772..cccd4f6 100644
+--- a/lib/include/chiaki/remote/holepunch.h
++++ b/lib/include/chiaki/remote/holepunch.h
+@@ -208,6 +208,18 @@ CHIAKI_EXPORT void chiaki_holepunch_session_force_port_guessing(
+ CHIAKI_EXPORT void chiaki_holepunch_session_set_ws_fqdn_override(
+     ChiakiHolepunchSession session, const char *fqdn);
+ 
++/**
++ * Configure an RFC 5766 TURN UDP relay (e.g. Cloudflare Realtime TURN) for this holepunch session.
++ * When enabled, both CTRL and DATA sockets allocate public relay endpoints on the TURN server
++ * and tunnel through a local 127.0.0.1 bridge so peers behind strict Symmetric/CGNAT can punch in.
++ */
++CHIAKI_EXPORT void chiaki_holepunch_session_set_turn_relay(
++    ChiakiHolepunchSession session,
++    const char *turn_host,
++    uint16_t turn_port,
++    const char *username,
++    const char *credential);
++
+     /**
+  *
+  * Sets the number of ports to use for port guessing NAT traversal.
+diff --git a/lib/src/remote/holepunch.c b/lib/src/remote/holepunch.c
+index d5104d1..cf0a453 100644
+--- a/lib/src/remote/holepunch.c
++++ b/lib/src/remote/holepunch.c
+@@ -73,6 +73,7 @@
+ 
+ #include "../utils.h"
+ #include "stun.h"
++#include "turn_proxy.h"
+ 
+ #define UUIDV4_STR_LEN 37
+ #define SECOND_US 1000000L
+@@ -331,6 +332,13 @@ typedef struct session_t
+     bool force_port_guessing;
+     int port_guessing_count;
+     int port_guessing_socks;
++    bool turn_enabled;
++    char turn_host[128];
++    uint16_t turn_port;
++    char turn_username[256];
++    char turn_credential[256];
++    ChiakiTurnProxy *turn_proxy_ctrl;
++    ChiakiTurnProxy *turn_proxy_data;
+     StunServer stun_server_list[10];
+     StunServer stun_server_list_ipv6[10];
+     size_t num_stun_servers;
+@@ -788,6 +796,13 @@ CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
+     session->force_port_guessing = false;
+     session->port_guessing_count = RANDOM_ALLOCATION_GUESSES_NUMBER;
+     session->port_guessing_socks = RANDOM_ALLOCATION_SOCKS_NUMBER;
++    session->turn_enabled = false;
++    session->turn_port = 0;
++    session->turn_host[0] = '\0';
++    session->turn_username[0] = '\0';
++    session->turn_credential[0] = '\0';
++    session->turn_proxy_ctrl = NULL;
++    session->turn_proxy_data = NULL;
+     session->num_stun_servers = 0;
+     session->num_stun_servers_ipv6 = 0;
+     session->gw.data = NULL;
+@@ -1522,6 +1537,22 @@ cleanup:
+     return err;
+ }
+ 
++CHIAKI_EXPORT void chiaki_holepunch_session_set_turn_relay(
++    ChiakiHolepunchSession session,
++    const char *turn_host,
++    uint16_t turn_port,
++    const char *username,
++    const char *credential)
++{
++    if (!session || !turn_host || !username || !credential || turn_port == 0)
++        return;
++    session->turn_enabled = true;
++    snprintf(session->turn_host, sizeof(session->turn_host), "%s", turn_host);
++    session->turn_port = turn_port;
++    snprintf(session->turn_username, sizeof(session->turn_username), "%s", username);
++    snprintf(session->turn_credential, sizeof(session->turn_credential), "%s", credential);
++}
++
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_punch_hole(Session* session, ChiakiHolepunchPortType port_type)
+ {
+     ChiakiErrorCode err;
+@@ -1631,7 +1662,64 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_punch_hole(Session* sessi
+         print_candidate(session->log, &console_req->candidates[i]);
+     }
+     Candidate selected_candidate;
+-    err = check_candidates(session, session->local_candidates, console_req->candidates, console_req->num_candidates, &sock, &selected_candidate);
++    if (session->turn_enabled)
++    {
++        ChiakiTurnProxy *proxy = (port_type == CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL)
++            ? session->turn_proxy_ctrl : session->turn_proxy_data;
++        uint16_t our_local_port = (port_type == CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL)
++            ? session->local_port_ctrl : session->local_port_data;
++
++        // Pick the PS5's public IPv4 candidate (prefer STUN, then STATIC, skipping RFC1918)
++        const Candidate *ps5_pub = NULL;
++        for (size_t i = 0; i < console_req->num_candidates; i++)
++        {
++            const Candidate *c = &console_req->candidates[i];
++            if (c->type == CANDIDATE_TYPE_LOCAL)
++                continue;
++            if (strncmp(c->addr, "192.168.", 8) == 0 || strncmp(c->addr, "10.", 3) == 0 || strchr(c->addr, ':') != NULL)
++                continue;
++            if (!ps5_pub || c->type == CANDIDATE_TYPE_STUN)
++                ps5_pub = c;
++        }
++        if (!proxy || !ps5_pub)
++        {
++            CHIAKI_LOGE(session->log, "TURN: missing proxy or public IPv4 candidate from console");
++            err = CHIAKI_ERR_NETWORK;
++            goto cleanup;
++        }
++        err = chiaki_turn_proxy_start(proxy, our_local_port, ps5_pub->addr, ps5_pub->port);
++        if (err != CHIAKI_ERR_SUCCESS)
++        {
++            CHIAKI_LOGE(session->log, "TURN: failed to start TURN proxy for %s:%u", ps5_pub->addr, ps5_pub->port);
++            goto cleanup;
++        }
++
++        Candidate synthetic_candidate;
++        memset(&synthetic_candidate, 0, sizeof(synthetic_candidate));
++        synthetic_candidate.type = CANDIDATE_TYPE_STUN;
++        snprintf(synthetic_candidate.addr, sizeof(synthetic_candidate.addr), "127.0.0.1");
++        snprintf(synthetic_candidate.addr_mapped, sizeof(synthetic_candidate.addr_mapped), "0.0.0.0");
++        synthetic_candidate.port = chiaki_turn_proxy_local_port(proxy);
++        synthetic_candidate.port_mapped = 0;
++
++        err = check_candidates(session, session->local_candidates, &synthetic_candidate, 1, &sock, &selected_candidate);
++        if (err == CHIAKI_ERR_SUCCESS)
++        {
++            // Report real PS5 public IP:port + Cloudflare relay mapped IP:port in ACCEPT message
++            char active_ip[INET_ADDRSTRLEN] = {0};
++            uint16_t active_port = ps5_pub->port;
++            chiaki_turn_proxy_get_active_peer(proxy, active_ip, sizeof(active_ip), &active_port);
++            selected_candidate.type = CANDIDATE_TYPE_STUN;
++            snprintf(selected_candidate.addr, sizeof(selected_candidate.addr), "%s", active_ip[0] ? active_ip : ps5_pub->addr);
++            selected_candidate.port = active_port;
++            snprintf(selected_candidate.addr_mapped, sizeof(selected_candidate.addr_mapped), "%s", chiaki_turn_proxy_relay_ip(proxy));
++            selected_candidate.port_mapped = chiaki_turn_proxy_relay_port(proxy);
++        }
++    }
++    else
++    {
++        err = check_candidates(session, session->local_candidates, console_req->candidates, console_req->num_candidates, &sock, &selected_candidate);
++    }
+     if (err != CHIAKI_ERR_SUCCESS)
+     {
+         CHIAKI_LOGE(
+@@ -1906,6 +1994,10 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
+     {
+         free(session->stun_server_list_ipv6[i].host);
+     }
++    chiaki_turn_proxy_destroy(session->turn_proxy_ctrl);
++    session->turn_proxy_ctrl = NULL;
++    chiaki_turn_proxy_destroy(session->turn_proxy_data);
++    session->turn_proxy_data = NULL;
+     chiaki_stop_pipe_fini(&session->select_pipe);
+     chiaki_stop_pipe_fini(&session->notif_pipe);
+     chiaki_mutex_fini(&session->notif_mutex);
+@@ -2647,6 +2739,116 @@ CHIAKI_EXPORT ChiakiErrorCode holepunch_session_create_offer(Session *session)
+         free(session->local_candidates);
+         session->local_candidates = NULL;
+     }
++    if (session->turn_enabled)
++    {
++        bool is_data = (session->state & SESSION_STATE_CTRL_ESTABLISHED) != 0;
++        ChiakiTurnProxy *proxy = chiaki_turn_proxy_create(
++            session->turn_host,
++            session->turn_port,
++            session->turn_username,
++            session->turn_credential,
++            session->log);
++        if (!proxy)
++        {
++            CHIAKI_LOGE(session->log, "holepunch_session_create_offer: TURN relay allocation failed");
++            return CHIAKI_ERR_NETWORK;
++        }
++        if (!is_data)
++        {
++            chiaki_turn_proxy_destroy(session->turn_proxy_ctrl);
++            session->turn_proxy_ctrl = proxy;
++        }
++        else
++        {
++            chiaki_turn_proxy_destroy(session->turn_proxy_data);
++            session->turn_proxy_data = proxy;
++        }
++
++        session->ipv4_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++        if (CHIAKI_SOCKET_IS_INVALID(session->ipv4_sock))
++            return CHIAKI_ERR_UNKNOWN;
++        struct sockaddr_in laddr;
++        memset(&laddr, 0, sizeof(laddr));
++        laddr.sin_family = AF_INET;
++        laddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++        laddr.sin_port = 0;
++        socklen_t llen = sizeof(laddr);
++        if (bind(session->ipv4_sock, (struct sockaddr *)&laddr, llen) < 0 ||
++            getsockname(session->ipv4_sock, (struct sockaddr *)&laddr, &llen) < 0)
++        {
++            CHIAKI_SOCKET_CLOSE(session->ipv4_sock);
++            session->ipv4_sock = CHIAKI_INVALID_SOCKET;
++            return CHIAKI_ERR_UNKNOWN;
++        }
++        uint16_t local_port = ntohs(laddr.sin_port);
++        if (!is_data)
++            session->local_port_ctrl = local_port;
++        else
++            session->local_port_data = local_port;
++
++        if (chiaki_socket_set_nonblock(session->ipv4_sock, true) != CHIAKI_ERR_SUCCESS)
++        {
++            CHIAKI_SOCKET_CLOSE(session->ipv4_sock);
++            session->ipv4_sock = CHIAKI_INVALID_SOCKET;
++            return CHIAKI_ERR_UNKNOWN;
++        }
++        session->ipv6_sock = CHIAKI_INVALID_SOCKET;
++        session->stun_allocation_increment = 0;
++        session->stun_random_allocation = false;
++
++        SessionMessage msg = {
++            .action = SESSION_MESSAGE_ACTION_OFFER,
++            .req_id = session->local_req_id++,
++            .error = 0,
++            .conn_request = calloc(1, sizeof(ConnectionRequest)),
++            .notification = NULL,
++        };
++        if (!msg.conn_request)
++            return CHIAKI_ERR_MEMORY;
++        msg.conn_request->sid = session->sid_local;
++        msg.conn_request->peer_sid = session->sid_console;
++        msg.conn_request->nat_type = 2;
++        memcpy(msg.conn_request->local_hashed_id, session->hashed_id_local, sizeof(session->hashed_id_local));
++        msg.conn_request->num_candidates = 1;
++        msg.conn_request->candidates = calloc(2, sizeof(Candidate));
++        if (!msg.conn_request->candidates)
++        {
++            free(msg.conn_request);
++            return CHIAKI_ERR_MEMORY;
++        }
++
++        Candidate *relay_cand = &msg.conn_request->candidates[0];
++        relay_cand->type = CANDIDATE_TYPE_STATIC;
++        snprintf(relay_cand->addr, sizeof(relay_cand->addr), "%s", chiaki_turn_proxy_relay_ip(proxy));
++        snprintf(relay_cand->addr_mapped, sizeof(relay_cand->addr_mapped), "0.0.0.0");
++        relay_cand->port = chiaki_turn_proxy_relay_port(proxy);
++        relay_cand->port_mapped = 0;
++
++        snprintf(session->client_local_ip, sizeof(session->client_local_ip), "127.0.0.1");
++        session->local_candidates = calloc(2, sizeof(Candidate));
++        if (!session->local_candidates)
++        {
++            free(msg.conn_request->candidates);
++            free(msg.conn_request);
++            return CHIAKI_ERR_MEMORY;
++        }
++        session->local_candidates[0].type = CANDIDATE_TYPE_LOCAL;
++        snprintf(session->local_candidates[0].addr, sizeof(session->local_candidates[0].addr), "127.0.0.1");
++        snprintf(session->local_candidates[0].addr_mapped, sizeof(session->local_candidates[0].addr_mapped), "0.0.0.0");
++        session->local_candidates[0].port = local_port;
++        memcpy(&session->local_candidates[1], relay_cand, sizeof(Candidate));
++
++        session->our_offer_msg = malloc(sizeof(SessionMessage));
++        if (!session->our_offer_msg)
++        {
++            free(msg.conn_request->candidates);
++            free(msg.conn_request);
++            return CHIAKI_ERR_MEMORY;
++        }
++        memcpy(session->our_offer_msg, &msg, sizeof(SessionMessage));
++        return CHIAKI_ERR_SUCCESS;
++    }
++
+     // Create socket with available local port for connection
+     session->ipv4_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+     if (CHIAKI_SOCKET_IS_INVALID(session->ipv4_sock))
+diff --git a/lib/src/remote/turn_proxy.c b/lib/src/remote/turn_proxy.c
+new file mode 100644
+index 0000000..245b517
+--- /dev/null
++++ b/lib/src/remote/turn_proxy.c
+@@ -0,0 +1,680 @@
++#include "turn_proxy.h"
++
++#include <arpa/inet.h>
++#include <errno.h>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <openssl/evp.h>
++#include <openssl/hmac.h>
++#include <openssl/rand.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <time.h>
++#include <unistd.h>
++
++#define TURN_MAGIC_COOKIE 0x2112A442U
++#define TURN_CHANNEL_NUM  0x4000U
++
++#define STUN_MSG_ALLOCATE_REQ     0x0003U
++#define STUN_MSG_ALLOCATE_RES     0x0103U
++#define STUN_MSG_ALLOCATE_ERR     0x0113U
++#define STUN_MSG_REFRESH_REQ      0x0004U
++#define STUN_MSG_CREATE_PERM_REQ  0x0008U
++#define STUN_MSG_CREATE_PERM_RES  0x0108U
++#define STUN_MSG_CHANNEL_BIND_REQ 0x0009U
++#define STUN_MSG_CHANNEL_BIND_RES 0x0109U
++#define STUN_MSG_SEND_IND         0x0016U
++#define STUN_MSG_DATA_IND         0x0017U
++
++#define STUN_ATTR_USERNAME            0x0006U
++#define STUN_ATTR_MESSAGE_INTEGRITY   0x0008U
++#define STUN_ATTR_CHANNEL_NUMBER      0x000CU
++#define STUN_ATTR_LIFETIME            0x000DU
++#define STUN_ATTR_XOR_PEER_ADDRESS    0x0012U
++#define STUN_ATTR_DATA                0x0013U
++#define STUN_ATTR_REALM               0x0014U
++#define STUN_ATTR_NONCE               0x0015U
++#define STUN_ATTR_XOR_RELAYED_ADDRESS 0x0016U
++#define STUN_ATTR_REQUESTED_TRANSPORT 0x0019U
++
++struct chiaki_turn_proxy_t {
++    ChiakiLog *log;
++    int turn_fd;
++    int local_fd;
++    uint16_t proxy_local_port;
++    uint16_t client_local_port;
++
++    char relay_ip[INET_ADDRSTRLEN];
++    uint16_t relay_port;
++
++    char username[256];
++    char realm[128];
++    char nonce[256];
++    uint8_t auth_key[16];
++
++    pthread_mutex_t peer_mutex;
++    char peer_ip[INET_ADDRSTRLEN];
++    uint32_t peer_ip_be;
++    uint16_t active_peer_port;
++    uint16_t bound_peer_port;
++    bool channel_bound;
++    bool channel_bind_sent;
++
++    pthread_t thread;
++    bool thread_started;
++    volatile bool should_stop;
++};
++
++static size_t append_attr(uint8_t *buf, size_t offset, uint16_t type, const void *val, uint16_t len)
++{
++    uint16_t type_be = htons(type);
++    uint16_t len_be = htons(len);
++    memcpy(buf + offset, &type_be, 2);
++    memcpy(buf + offset + 2, &len_be, 2);
++    if (len > 0 && val)
++        memcpy(buf + offset + 4, val, len);
++    size_t padded = (len + 3U) & ~3U;
++    if (padded > len)
++        memset(buf + offset + 4 + len, 0, padded - len);
++    return offset + 4 + padded;
++}
++
++static void encode_xor_addr(uint8_t out[8], uint32_t ip_be, uint16_t port_host)
++{
++    uint16_t xport = htons((uint16_t)(port_host ^ (TURN_MAGIC_COOKIE >> 16)));
++    uint32_t xip = ip_be ^ htonl(TURN_MAGIC_COOKIE);
++    out[0] = 0;
++    out[1] = 0x01; // IPv4
++    memcpy(out + 2, &xport, 2);
++    memcpy(out + 4, &xip, 4);
++}
++
++static bool decode_xor_addr(const uint8_t *val, size_t len, uint32_t *ip_be_out, uint16_t *port_out)
++{
++    if (len < 8 || val[1] != 0x01)
++        return false;
++    uint16_t xport;
++    uint32_t xip;
++    memcpy(&xport, val + 2, 2);
++    memcpy(&xip, val + 4, 4);
++    *port_out = (uint16_t)(ntohs(xport) ^ (TURN_MAGIC_COOKIE >> 16));
++    *ip_be_out = xip ^ htonl(TURN_MAGIC_COOKIE);
++    return true;
++}
++
++static size_t finalize_stun_msg(uint8_t *buf, uint16_t msg_type, const uint8_t txid[12], size_t body_len, const uint8_t *auth_key)
++{
++    uint16_t type_be = htons(msg_type);
++    uint32_t cookie_be = htonl(TURN_MAGIC_COOKIE);
++    memcpy(buf, &type_be, 2);
++    memcpy(buf + 4, &cookie_be, 4);
++    memcpy(buf + 8, txid, 12);
++
++    if (auth_key)
++    {
++        uint16_t len_with_mi = htons((uint16_t)(body_len + 24));
++        memcpy(buf + 2, &len_with_mi, 2);
++        unsigned int md_len = 0;
++        uint8_t digest[20];
++        HMAC(EVP_sha1(), auth_key, 16, buf, 20 + body_len, digest, &md_len);
++        body_len = append_attr(buf, 20 + body_len, STUN_ATTR_MESSAGE_INTEGRITY, digest, 20) - 20;
++    }
++    uint16_t final_len_be = htons((uint16_t)body_len);
++    memcpy(buf + 2, &final_len_be, 2);
++    return 20 + body_len;
++}
++
++static bool compute_turn_key(const char *username, const char *realm, const char *credential, uint8_t out_key[16])
++{
++    char combined[640];
++    int n = snprintf(combined, sizeof(combined), "%s:%s:%s", username, realm, credential);
++    if (n <= 0 || (size_t)n >= sizeof(combined))
++        return false;
++    unsigned int out_len = 0;
++    return EVP_Digest(combined, (size_t)n, out_key, &out_len, EVP_md5(), NULL) == 1 && out_len == 16;
++}
++
++static ssize_t turn_send_recv_sync(int fd, const uint8_t *req, size_t req_len, uint8_t *resp, size_t resp_cap)
++{
++    for (int attempt = 0; attempt < 4; attempt++)
++    {
++        if (send(fd, req, req_len, 0) < 0)
++            return -1;
++        struct pollfd pfd = { .fd = fd, .events = POLLIN };
++        int pr = poll(&pfd, 1, 1500);
++        if (pr > 0 && (pfd.revents & POLLIN))
++        {
++            ssize_t r = recv(fd, resp, resp_cap, 0);
++            if (r >= 20)
++                return r;
++        }
++    }
++    return -1;
++}
++
++static bool find_stun_attr(const uint8_t *msg, size_t msg_len, uint16_t target_type, const uint8_t **val_out, uint16_t *len_out)
++{
++    if (msg_len < 20)
++        return false;
++    uint16_t declared_len;
++    memcpy(&declared_len, msg + 2, 2);
++    size_t end = 20 + ntohs(declared_len);
++    if (end > msg_len)
++        end = msg_len;
++
++    size_t pos = 20;
++    while (pos + 4 <= end)
++    {
++        uint16_t atype, alen;
++        memcpy(&atype, msg + pos, 2);
++        memcpy(&alen, msg + pos + 2, 2);
++        atype = ntohs(atype);
++        alen = ntohs(alen);
++        pos += 4;
++        if (pos + alen > end)
++            break;
++        if (atype == target_type)
++        {
++            *val_out = msg + pos;
++            *len_out = alen;
++            return true;
++        }
++        pos += (alen + 3U) & ~3U;
++    }
++    return false;
++}
++
++static void send_channel_bind_async(ChiakiTurnProxy *proxy, uint32_t peer_ip_be, uint16_t peer_port)
++{
++    uint8_t req[512];
++    uint8_t txid[12];
++    RAND_bytes(txid, 12);
++
++    uint8_t ch_attr[4] = { (uint8_t)(TURN_CHANNEL_NUM >> 8), (uint8_t)(TURN_CHANNEL_NUM & 0xFF), 0, 0 };
++    uint8_t peer_attr[8];
++    encode_xor_addr(peer_attr, peer_ip_be, peer_port);
++
++    size_t off = 20;
++    off = append_attr(req, off, STUN_ATTR_CHANNEL_NUMBER, ch_attr, 4);
++    off = append_attr(req, off, STUN_ATTR_XOR_PEER_ADDRESS, peer_attr, 8);
++    off = append_attr(req, off, STUN_ATTR_USERNAME, proxy->username, (uint16_t)strlen(proxy->username));
++    off = append_attr(req, off, STUN_ATTR_REALM, proxy->realm, (uint16_t)strlen(proxy->realm));
++    off = append_attr(req, off, STUN_ATTR_NONCE, proxy->nonce, (uint16_t)strlen(proxy->nonce));
++    size_t total = finalize_stun_msg(req, STUN_MSG_CHANNEL_BIND_REQ, txid, off - 20, proxy->auth_key);
++    (void)send(proxy->turn_fd, req, total, 0);
++}
++
++static void send_refresh_and_perm_async(ChiakiTurnProxy *proxy, uint32_t peer_ip_be)
++{
++    uint8_t req[512];
++    uint8_t txid[12];
++
++    // Refresh allocation (lifetime 600s)
++    RAND_bytes(txid, 12);
++    uint32_t lifetime_be = htonl(600);
++    size_t off = 20;
++    off = append_attr(req, off, STUN_ATTR_LIFETIME, &lifetime_be, 4);
++    off = append_attr(req, off, STUN_ATTR_USERNAME, proxy->username, (uint16_t)strlen(proxy->username));
++    off = append_attr(req, off, STUN_ATTR_REALM, proxy->realm, (uint16_t)strlen(proxy->realm));
++    off = append_attr(req, off, STUN_ATTR_NONCE, proxy->nonce, (uint16_t)strlen(proxy->nonce));
++    size_t total = finalize_stun_msg(req, STUN_MSG_REFRESH_REQ, txid, off - 20, proxy->auth_key);
++    (void)send(proxy->turn_fd, req, total, 0);
++
++    // Refresh CreatePermission(peer_ip)
++    RAND_bytes(txid, 12);
++    uint8_t peer_attr[8];
++    encode_xor_addr(peer_attr, peer_ip_be, 0);
++    off = 20;
++    off = append_attr(req, off, STUN_ATTR_XOR_PEER_ADDRESS, peer_attr, 8);
++    off = append_attr(req, off, STUN_ATTR_USERNAME, proxy->username, (uint16_t)strlen(proxy->username));
++    off = append_attr(req, off, STUN_ATTR_REALM, proxy->realm, (uint16_t)strlen(proxy->realm));
++    off = append_attr(req, off, STUN_ATTR_NONCE, proxy->nonce, (uint16_t)strlen(proxy->nonce));
++    total = finalize_stun_msg(req, STUN_MSG_CREATE_PERM_REQ, txid, off - 20, proxy->auth_key);
++    (void)send(proxy->turn_fd, req, total, 0);
++}
++
++ChiakiTurnProxy *chiaki_turn_proxy_create(
++    const char *turn_host,
++    uint16_t turn_port,
++    const char *username,
++    const char *credential,
++    ChiakiLog *log)
++{
++    if (!turn_host || !username || !credential)
++        return NULL;
++
++    ChiakiTurnProxy *proxy = calloc(1, sizeof(ChiakiTurnProxy));
++    if (!proxy)
++        return NULL;
++    proxy->log = log;
++    proxy->turn_fd = -1;
++    proxy->local_fd = -1;
++    pthread_mutex_init(&proxy->peer_mutex, NULL);
++    snprintf(proxy->username, sizeof(proxy->username), "%s", username);
++
++    // Resolve TURN server (IPv4)
++    struct addrinfo hints;
++    memset(&hints, 0, sizeof(hints));
++    hints.ai_family = AF_INET;
++    hints.ai_socktype = SOCK_DGRAM;
++    char port_str[16];
++    snprintf(port_str, sizeof(port_str), "%u", turn_port);
++    struct addrinfo *res = NULL;
++    if (getaddrinfo(turn_host, port_str, &hints, &res) != 0 || !res)
++    {
++        CHIAKI_LOGE(log, "TURN: failed to resolve %s:%u", turn_host, turn_port);
++        chiaki_turn_proxy_destroy(proxy);
++        return NULL;
++    }
++
++    proxy->turn_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++    if (proxy->turn_fd < 0 || connect(proxy->turn_fd, res->ai_addr, res->ai_addrlen) < 0)
++    {
++        CHIAKI_LOGE(log, "TURN: failed to connect UDP socket to %s:%u (errno=%d)", turn_host, turn_port, errno);
++        freeaddrinfo(res);
++        chiaki_turn_proxy_destroy(proxy);
++        return NULL;
++    }
++    freeaddrinfo(res);
++
++    // Increase UDP buffers for 1080p60 video streaming
++    int buf_sz = 2 * 1024 * 1024;
++    (void)setsockopt(proxy->turn_fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
++    (void)setsockopt(proxy->turn_fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
++
++    // Step 1: Unauthenticated Allocate -> 401 REALM + NONCE
++    uint8_t req[512];
++    uint8_t resp[2048];
++    uint8_t txid[12];
++    RAND_bytes(txid, 12);
++    uint8_t udp_transport[4] = { 17, 0, 0, 0 };
++    size_t off = append_attr(req, 20, STUN_ATTR_REQUESTED_TRANSPORT, udp_transport, 4);
++    size_t req_len = finalize_stun_msg(req, STUN_MSG_ALLOCATE_REQ, txid, off - 20, NULL);
++
++    ssize_t rlen = turn_send_recv_sync(proxy->turn_fd, req, req_len, resp, sizeof(resp));
++    if (rlen < 20)
++    {
++        CHIAKI_LOGE(log, "TURN: initial Allocate timed out");
++        chiaki_turn_proxy_destroy(proxy);
++        return NULL;
++    }
++
++    const uint8_t *realm_val = NULL, *nonce_val = NULL;
++    uint16_t realm_len = 0, nonce_len = 0;
++    if (!find_stun_attr(resp, (size_t)rlen, STUN_ATTR_REALM, &realm_val, &realm_len) ||
++        !find_stun_attr(resp, (size_t)rlen, STUN_ATTR_NONCE, &nonce_val, &nonce_len))
++    {
++        CHIAKI_LOGE(log, "TURN: missing REALM/NONCE in Allocate 401 challenge");
++        chiaki_turn_proxy_destroy(proxy);
++        return NULL;
++    }
++    if (realm_len >= sizeof(proxy->realm) || nonce_len >= sizeof(proxy->nonce))
++    {
++        chiaki_turn_proxy_destroy(proxy);
++        return NULL;
++    }
++    memcpy(proxy->realm, realm_val, realm_len);
++    proxy->realm[realm_len] = '\0';
++    memcpy(proxy->nonce, nonce_val, nonce_len);
++    proxy->nonce[nonce_len] = '\0';
++
++    if (!compute_turn_key(proxy->username, proxy->realm, credential, proxy->auth_key))
++    {
++        CHIAKI_LOGE(log, "TURN: failed to compute MD5 auth key");
++        chiaki_turn_proxy_destroy(proxy);
++        return NULL;
++    }
++
++    // Step 2: Authenticated Allocate
++    RAND_bytes(txid, 12);
++    off = 20;
++    off = append_attr(req, off, STUN_ATTR_REQUESTED_TRANSPORT, udp_transport, 4);
++    off = append_attr(req, off, STUN_ATTR_USERNAME, proxy->username, (uint16_t)strlen(proxy->username));
++    off = append_attr(req, off, STUN_ATTR_REALM, proxy->realm, (uint16_t)strlen(proxy->realm));
++    off = append_attr(req, off, STUN_ATTR_NONCE, proxy->nonce, (uint16_t)strlen(proxy->nonce));
++    req_len = finalize_stun_msg(req, STUN_MSG_ALLOCATE_REQ, txid, off - 20, proxy->auth_key);
++
++    rlen = turn_send_recv_sync(proxy->turn_fd, req, req_len, resp, sizeof(resp));
++    if (rlen < 20)
++    {
++        CHIAKI_LOGE(log, "TURN: authenticated Allocate timed out");
++        chiaki_turn_proxy_destroy(proxy);
++        return NULL;
++    }
++    uint16_t rtype;
++    memcpy(&rtype, resp, 2);
++    rtype = ntohs(rtype);
++    const uint8_t *relayed_val = NULL;
++    uint16_t relayed_len = 0;
++    uint32_t relay_ip_be = 0;
++    if (rtype != STUN_MSG_ALLOCATE_RES ||
++        !find_stun_attr(resp, (size_t)rlen, STUN_ATTR_XOR_RELAYED_ADDRESS, &relayed_val, &relayed_len) ||
++        !decode_xor_addr(relayed_val, relayed_len, &relay_ip_be, &proxy->relay_port))
++    {
++        CHIAKI_LOGE(log, "TURN: Allocate rejected (msg_type=0x%04x)", rtype);
++        chiaki_turn_proxy_destroy(proxy);
++        return NULL;
++    }
++    inet_ntop(AF_INET, &relay_ip_be, proxy->relay_ip, sizeof(proxy->relay_ip));
++
++    // Step 3: Bind local 127.0.0.1 UDP socket for chiaki to talk to
++    proxy->local_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++    if (proxy->local_fd < 0)
++    {
++        chiaki_turn_proxy_destroy(proxy);
++        return NULL;
++    }
++    (void)setsockopt(proxy->local_fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
++    (void)setsockopt(proxy->local_fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
++
++    struct sockaddr_in laddr;
++    memset(&laddr, 0, sizeof(laddr));
++    laddr.sin_family = AF_INET;
++    laddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    laddr.sin_port = 0;
++    socklen_t llen = sizeof(laddr);
++    if (bind(proxy->local_fd, (struct sockaddr *)&laddr, llen) < 0 ||
++        getsockname(proxy->local_fd, (struct sockaddr *)&laddr, &llen) < 0)
++    {
++        chiaki_turn_proxy_destroy(proxy);
++        return NULL;
++    }
++    proxy->proxy_local_port = ntohs(laddr.sin_port);
++
++    CHIAKI_LOGI(log, "TURN: Allocated relay %s:%u (local bridge 127.0.0.1:%u)",
++        proxy->relay_ip, proxy->relay_port, proxy->proxy_local_port);
++    return proxy;
++}
++
++const char *chiaki_turn_proxy_relay_ip(const ChiakiTurnProxy *proxy)
++{
++    return proxy ? proxy->relay_ip : "";
++}
++
++uint16_t chiaki_turn_proxy_relay_port(const ChiakiTurnProxy *proxy)
++{
++    return proxy ? proxy->relay_port : 0;
++}
++
++uint16_t chiaki_turn_proxy_local_port(const ChiakiTurnProxy *proxy)
++{
++    return proxy ? proxy->proxy_local_port : 0;
++}
++
++static void *turn_proxy_thread_func(void *arg)
++{
++    ChiakiTurnProxy *proxy = (ChiakiTurnProxy *)arg;
++    struct sockaddr_in client_dst;
++    memset(&client_dst, 0, sizeof(client_dst));
++    client_dst.sin_family = AF_INET;
++    client_dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    client_dst.sin_port = htons(proxy->client_local_port);
++
++    uint8_t in_buf[4096];
++    uint8_t out_buf[4096];
++    time_t last_refresh = time(NULL);
++
++    while (!proxy->should_stop)
++    {
++        struct pollfd pfds[2] = {
++            { .fd = proxy->local_fd, .events = POLLIN },
++            { .fd = proxy->turn_fd,  .events = POLLIN },
++        };
++        int pr = poll(pfds, 2, 100);
++        if (pr < 0)
++        {
++            if (errno == EINTR)
++                continue;
++            break;
++        }
++
++        // Periodic TURN refresh every 240s
++        time_t now = time(NULL);
++        if (now - last_refresh >= 240)
++        {
++            last_refresh = now;
++            pthread_mutex_lock(&proxy->peer_mutex);
++            uint32_t pip = proxy->peer_ip_be;
++            uint16_t pport = proxy->active_peer_port;
++            bool bound = proxy->channel_bound;
++            pthread_mutex_unlock(&proxy->peer_mutex);
++            send_refresh_and_perm_async(proxy, pip);
++            if (bound && pport > 0)
++                send_channel_bind_async(proxy, pip, pport);
++        }
++
++        // 1. Local chiaki socket -> Cloudflare TURN -> PS5
++        if (pr > 0 && (pfds[0].revents & POLLIN))
++        {
++            struct sockaddr_in src;
++            socklen_t slen = sizeof(src);
++            ssize_t n = recvfrom(proxy->local_fd, in_buf, sizeof(in_buf) - 64, 0, (struct sockaddr *)&src, &slen);
++            if (n > 0)
++            {
++                // Track actual chiaki client port in case it changed
++                uint16_t sport = ntohs(src.sin_port);
++                if (sport != 0)
++                    client_dst.sin_port = htons(sport);
++
++                pthread_mutex_lock(&proxy->peer_mutex);
++                uint32_t pip = proxy->peer_ip_be;
++                uint16_t pport = proxy->active_peer_port;
++                bool use_channel = proxy->channel_bound && (proxy->bound_peer_port == pport);
++                pthread_mutex_unlock(&proxy->peer_mutex);
++
++                if (use_channel)
++                {
++                    // 4-byte RFC 5766 ChannelData framing
++                    uint16_t ch_be = htons(TURN_CHANNEL_NUM);
++                    uint16_t len_be = htons((uint16_t)n);
++                    memcpy(out_buf, &ch_be, 2);
++                    memcpy(out_buf + 2, &len_be, 2);
++                    memcpy(out_buf + 4, in_buf, (size_t)n);
++                    (void)send(proxy->turn_fd, out_buf, (size_t)n + 4, 0);
++                }
++                else
++                {
++                    // RFC 5766 Send Indication (no MESSAGE-INTEGRITY needed for indications)
++                    uint8_t txid[12];
++                    RAND_bytes(txid, 12);
++                    uint8_t peer_attr[8];
++                    encode_xor_addr(peer_attr, pip, pport);
++                    size_t off = 20;
++                    off = append_attr(out_buf, off, STUN_ATTR_XOR_PEER_ADDRESS, peer_attr, 8);
++                    off = append_attr(out_buf, off, STUN_ATTR_DATA, in_buf, (uint16_t)n);
++                    size_t total = finalize_stun_msg(out_buf, STUN_MSG_SEND_IND, txid, off - 20, NULL);
++                    (void)send(proxy->turn_fd, out_buf, total, 0);
++                }
++            }
++        }
++
++        // 2. Cloudflare TURN -> Local chiaki socket
++        if (pr > 0 && (pfds[1].revents & POLLIN))
++        {
++            ssize_t n = recv(proxy->turn_fd, in_buf, sizeof(in_buf), 0);
++            if (n < 4)
++                continue;
++
++            if ((in_buf[0] & 0xC0) == 0x40)
++            {
++                // ChannelData packet
++                uint16_t ch, dlen;
++                memcpy(&ch, in_buf, 2);
++                memcpy(&dlen, in_buf + 2, 2);
++                ch = ntohs(ch);
++                dlen = ntohs(dlen);
++                if (ch == TURN_CHANNEL_NUM && (size_t)(4 + dlen) <= (size_t)n)
++                {
++                    (void)sendto(proxy->local_fd, in_buf + 4, dlen, 0,
++                        (struct sockaddr *)&client_dst, sizeof(client_dst));
++                }
++            }
++            else if (n >= 20)
++            {
++                uint32_t cookie;
++                memcpy(&cookie, in_buf + 4, 4);
++                if (ntohl(cookie) != TURN_MAGIC_COOKIE)
++                    continue;
++                uint16_t mtype;
++                memcpy(&mtype, in_buf, 2);
++                mtype = ntohs(mtype);
++
++                if (mtype == STUN_MSG_DATA_IND)
++                {
++                    const uint8_t *peer_val = NULL, *data_val = NULL;
++                    uint16_t peer_len = 0, data_len = 0;
++                    uint32_t rx_ip_be = 0;
++                    uint16_t rx_port = 0;
++                    if (find_stun_attr(in_buf, (size_t)n, STUN_ATTR_XOR_PEER_ADDRESS, &peer_val, &peer_len) &&
++                        find_stun_attr(in_buf, (size_t)n, STUN_ATTR_DATA, &data_val, &data_len) &&
++                        decode_xor_addr(peer_val, peer_len, &rx_ip_be, &rx_port))
++                    {
++                        bool need_bind = false;
++                        pthread_mutex_lock(&proxy->peer_mutex);
++                        if (rx_port != proxy->active_peer_port || rx_ip_be != proxy->peer_ip_be)
++                        {
++                            char rx_ip_str[INET_ADDRSTRLEN];
++                            inet_ntop(AF_INET, &rx_ip_be, rx_ip_str, sizeof(rx_ip_str));
++                            CHIAKI_LOGI(proxy->log, "TURN: Learned PS5 active CGNAT endpoint %s:%u (was %s:%u)",
++                                rx_ip_str, rx_port, proxy->peer_ip, proxy->active_peer_port);
++                            proxy->peer_ip_be = rx_ip_be;
++                            snprintf(proxy->peer_ip, sizeof(proxy->peer_ip), "%s", rx_ip_str);
++                            proxy->active_peer_port = rx_port;
++                            proxy->channel_bound = false;
++                            proxy->channel_bind_sent = true;
++                            need_bind = true;
++                        }
++                        else if (!proxy->channel_bind_sent)
++                        {
++                            proxy->channel_bind_sent = true;
++                            need_bind = true;
++                        }
++                        pthread_mutex_unlock(&proxy->peer_mutex);
++
++                        if (need_bind)
++                            send_channel_bind_async(proxy, rx_ip_be, rx_port);
++
++                        (void)sendto(proxy->local_fd, data_val, data_len, 0,
++                            (struct sockaddr *)&client_dst, sizeof(client_dst));
++                    }
++                }
++                else if (mtype == STUN_MSG_CHANNEL_BIND_RES)
++                {
++                    pthread_mutex_lock(&proxy->peer_mutex);
++                    proxy->bound_peer_port = proxy->active_peer_port;
++                    proxy->channel_bound = true;
++                    pthread_mutex_unlock(&proxy->peer_mutex);
++                    CHIAKI_LOGI(proxy->log, "TURN: ChannelBind active for %s:%u (4-byte framing)",
++                        proxy->peer_ip, proxy->bound_peer_port);
++                }
++            }
++        }
++    }
++    return NULL;
++}
++
++ChiakiErrorCode chiaki_turn_proxy_start(
++    ChiakiTurnProxy *proxy,
++    uint16_t client_local_port,
++    const char *peer_ip,
++    uint16_t initial_peer_port)
++{
++    if (!proxy || !peer_ip)
++        return CHIAKI_ERR_INVALID_DATA;
++
++    struct in_addr addr;
++    if (inet_pton(AF_INET, peer_ip, &addr) != 1)
++    {
++        CHIAKI_LOGE(proxy->log, "TURN: invalid IPv4 peer_ip '%s'", peer_ip);
++        return CHIAKI_ERR_INVALID_DATA;
++    }
++
++    proxy->client_local_port = client_local_port;
++    pthread_mutex_lock(&proxy->peer_mutex);
++    snprintf(proxy->peer_ip, sizeof(proxy->peer_ip), "%s", peer_ip);
++    proxy->peer_ip_be = addr.s_addr;
++    proxy->active_peer_port = initial_peer_port;
++    proxy->channel_bound = false;
++    proxy->channel_bind_sent = false;
++    pthread_mutex_unlock(&proxy->peer_mutex);
++
++    // Synchronous CreatePermission(peer_ip) so Cloudflare accepts packets from ANY port on peer_ip
++    uint8_t req[512];
++    uint8_t resp[1024];
++    uint8_t txid[12];
++    RAND_bytes(txid, 12);
++    uint8_t peer_attr[8];
++    encode_xor_addr(peer_attr, addr.s_addr, 0);
++
++    size_t off = 20;
++    off = append_attr(req, off, STUN_ATTR_XOR_PEER_ADDRESS, peer_attr, 8);
++    off = append_attr(req, off, STUN_ATTR_USERNAME, proxy->username, (uint16_t)strlen(proxy->username));
++    off = append_attr(req, off, STUN_ATTR_REALM, proxy->realm, (uint16_t)strlen(proxy->realm));
++    off = append_attr(req, off, STUN_ATTR_NONCE, proxy->nonce, (uint16_t)strlen(proxy->nonce));
++    size_t req_len = finalize_stun_msg(req, STUN_MSG_CREATE_PERM_REQ, txid, off - 20, proxy->auth_key);
++
++    ssize_t rlen = turn_send_recv_sync(proxy->turn_fd, req, req_len, resp, sizeof(resp));
++    if (rlen < 20)
++    {
++        CHIAKI_LOGE(proxy->log, "TURN: CreatePermission(%s) timed out", peer_ip);
++        return CHIAKI_ERR_TIMEOUT;
++    }
++    uint16_t rtype;
++    memcpy(&rtype, resp, 2);
++    if (ntohs(rtype) != STUN_MSG_CREATE_PERM_RES)
++    {
++        CHIAKI_LOGE(proxy->log, "TURN: CreatePermission(%s) failed (0x%04x)", peer_ip, ntohs(rtype));
++        return CHIAKI_ERR_NETWORK;
++    }
++    CHIAKI_LOGI(proxy->log, "TURN: CreatePermission(%s, ANY port) OK; starting relay thread", peer_ip);
++
++    proxy->should_stop = false;
++    if (pthread_create(&proxy->thread, NULL, turn_proxy_thread_func, proxy) != 0)
++        return CHIAKI_ERR_UNKNOWN;
++    proxy->thread_started = true;
++    return CHIAKI_ERR_SUCCESS;
++}
++
++void chiaki_turn_proxy_get_active_peer(
++    ChiakiTurnProxy *proxy,
++    char *ip_out,
++    size_t ip_out_len,
++    uint16_t *port_out)
++{
++    if (!proxy)
++        return;
++    pthread_mutex_lock(&proxy->peer_mutex);
++    if (ip_out && ip_out_len > 0)
++        snprintf(ip_out, ip_out_len, "%s", proxy->peer_ip);
++    if (port_out)
++        *port_out = proxy->active_peer_port;
++    pthread_mutex_unlock(&proxy->peer_mutex);
++}
++
++void chiaki_turn_proxy_destroy(ChiakiTurnProxy *proxy)
++{
++    if (!proxy)
++        return;
++    if (proxy->thread_started)
++    {
++        proxy->should_stop = true;
++        pthread_join(proxy->thread, NULL);
++        proxy->thread_started = false;
++    }
++    if (proxy->turn_fd >= 0)
++    {
++        close(proxy->turn_fd);
++        proxy->turn_fd = -1;
++    }
++    if (proxy->local_fd >= 0)
++    {
++        close(proxy->local_fd);
++        proxy->local_fd = -1;
++    }
++    pthread_mutex_destroy(&proxy->peer_mutex);
++    free(proxy);
++}
+diff --git a/lib/src/remote/turn_proxy.h b/lib/src/remote/turn_proxy.h
+new file mode 100644
+index 0000000..ab041a6
+--- /dev/null
++++ b/lib/src/remote/turn_proxy.h
+@@ -0,0 +1,60 @@
++#ifndef CHIAKI_TURN_PROXY_H
++#define CHIAKI_TURN_PROXY_H
++
++#include <chiaki/common.h>
++#include <chiaki/log.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct chiaki_turn_proxy_t ChiakiTurnProxy;
++
++/**
++ * Allocates a Cloudflare/RFC-5766 TURN UDP relay endpoint and opens a local 127.0.0.1 UDP proxy socket.
++ * Returns NULL on failure.
++ */
++ChiakiTurnProxy *chiaki_turn_proxy_create(
++    const char *turn_host,
++    uint16_t turn_port,
++    const char *username,
++    const char *credential,
++    ChiakiLog *log);
++
++/** Returns the allocated public relay IPv4 string (e.g. "104.30.145.205"). */
++const char *chiaki_turn_proxy_relay_ip(const ChiakiTurnProxy *proxy);
++
++/** Returns the allocated public relay UDP port. */
++uint16_t chiaki_turn_proxy_relay_port(const ChiakiTurnProxy *proxy);
++
++/** Returns the local 127.0.0.1 UDP port that chiaki sockets should send to / connect to. */
++uint16_t chiaki_turn_proxy_local_port(const ChiakiTurnProxy *proxy);
++
++/**
++ * Calls TURN CreatePermission(peer_ip) (IP-scoped, allowing ANY CGNAT source port from peer_ip)
++ * and starts the background localhost <-> TURN relay thread.
++ */
++ChiakiErrorCode chiaki_turn_proxy_start(
++    ChiakiTurnProxy *proxy,
++    uint16_t client_local_port,
++    const char *peer_ip,
++    uint16_t initial_peer_port);
++
++/** Returns the latest peer IP & port observed from incoming TURN packets (or initial_peer_port). */
++void chiaki_turn_proxy_get_active_peer(
++    ChiakiTurnProxy *proxy,
++    char *ip_out,
++    size_t ip_out_len,
++    uint16_t *port_out);
++
++/** Stops the relay thread and frees all resources. Safe to pass NULL. */
++void chiaki_turn_proxy_destroy(ChiakiTurnProxy *proxy);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif // CHIAKI_TURN_PROXY_H

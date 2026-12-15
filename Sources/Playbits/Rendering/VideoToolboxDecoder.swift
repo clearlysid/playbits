@@ -12,6 +12,7 @@ enum VideoCodecType {
 /// Delivers zero-copy NV12 CVPixelBuffers directly to Playbits' MetalFX renderer.
 final class VideoToolboxDecoder {
     var onPixelBuffer: ((CVPixelBuffer) -> Void)?
+    var onDecodeError: ((OSStatus) -> Void)?
 
     private let codec: VideoCodecType
     private var formatDescription: CMVideoFormatDescription?
@@ -153,7 +154,11 @@ final class VideoToolboxDecoder {
             flags: [._EnableAsynchronousDecompression],
             infoFlagsOut: &flagsOut
         ) { [weak self] status, _, imageBuffer, _, _ in
-            guard status == noErr, let imageBuffer else { return }
+            if status != noErr {
+                self?.onDecodeError?(status)
+                return
+            }
+            guard let imageBuffer else { return }
             self?.onPixelBuffer?(imageBuffer)
         }
     }

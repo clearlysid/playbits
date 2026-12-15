@@ -1,5 +1,6 @@
 import CChiaki
 import CoreVideo
+import Darwin
 import Foundation
 import QuartzCore
 
@@ -20,13 +21,24 @@ final class PlayStationSession: StreamSession {
     private var chiakiLog = ChiakiLog()
     private var chiakiSession = ChiakiSession()
     private var opusDecoder = ChiakiOpusDecoder()
+
+    // Lifecycle & C-resource ownership (all guarded by lifecycleLock)
+    private let lifecycleLock = NSLock()
+    private let holepunchGroup = DispatchGroup()
+    private let teardownQueue = DispatchQueue(label: "com.playbits.ps.teardown", qos: .utility)
     private var holepunchSession: ChiakiHolepunchSession?
     private var holepunchOwnedBySession = false
     private var sessionInitialized = false
+    private var opusInitialized = false
+    private var isStopped = false
+    private var hasEnteredConnected = false
+
     private var resolvedHost = ""
+    private var sessionStartTime = CACurrentMediaTime()
     private let logLock = NSLock()
     private var lastChiakiError: String? = nil
     private let chiakiLogURL = PlaybitsStorage.fileURL("chiaki.log")
+    private let chiakiPrevLogURL = PlaybitsStorage.fileURL("chiaki.prev.log")
 
     private let decoder: VideoToolboxDecoder
     private let audioPlayer = PCMStreamAudioPlayer()
@@ -39,7 +51,7 @@ final class PlayStationSession: StreamSession {
     private var measuredFps: Double = 0
     private var lastWidth = 1920
     private var lastHeight = 1080
-    private var isStopped = false
+    private var didLogFirstFrame = false
 
     init(
         console: StreamConsole,
@@ -53,10 +65,17 @@ final class PlayStationSession: StreamSession {
         self.store = store
         self.resolvedHost = registration.host
         self.decoder = VideoToolboxDecoder(codec: registration.isPS5 ? .hevc : .h264)
+        self.decoder.onDecodeError = { [weak self] status in
+            self?.recordInternalLog("VideoToolbox decode error OSStatus=\(status)")
+        }
         self.decoder.onPixelBuffer = { [weak self] pixelBuffer in
             guard let self else { return }
             self.lastWidth = CVPixelBufferGetWidth(pixelBuffer)
             self.lastHeight = CVPixelBufferGetHeight(pixelBuffer)
+            if !self.didLogFirstFrame {
+                self.didLogFirstFrame = true
+                self.recordInternalLog("First decoded video frame: \(self.lastWidth)x\(self.lastHeight)")
+            }
             self.frameCounter += 1
             let now = CACurrentMediaTime()
             if now - self.lastFpsSample >= 1.0 {
@@ -73,18 +92,32 @@ final class PlayStationSession: StreamSession {
     }
 
     func start() {
+        lifecycleLock.lock()
         isStopped = false
+        hasEnteredConnected = false
+        lifecycleLock.unlock()
+
+        didLogFirstFrame = false
+        sessionStartTime = CACurrentMediaTime()
+
         logLock.lock()
         lastChiakiError = nil
-        logLock.unlock()
+        // Preserve previous session log so retries don't wipe diagnostics
+        let fm = FileManager.default
+        if fm.fileExists(atPath: chiakiLogURL.path) {
+            try? fm.removeItem(at: chiakiPrevLogURL)
+            try? fm.moveItem(at: chiakiLogURL, to: chiakiPrevLogURL)
+        }
         try? "".write(to: chiakiLogURL, atomically: true, encoding: .utf8)
+        logLock.unlock()
 
         playbits_chiaki_init_global()
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         let mask = UInt32(
             CHIAKI_LOG_ERROR.rawValue |
             CHIAKI_LOG_WARNING.rawValue |
-            CHIAKI_LOG_INFO.rawValue
+            CHIAKI_LOG_INFO.rawValue |
+            CHIAKI_LOG_DEBUG.rawValue
         )
         chiaki_log_init(&chiakiLog, mask, { level, msgPtr, user in
             guard let msgPtr, let user else { return }
@@ -99,24 +132,72 @@ final class PlayStationSession: StreamSession {
         }
     }
 
+    private func isSessionStopped() -> Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return isStopped
+    }
+
+    private func elapsedMs() -> Int {
+        Int((CACurrentMediaTime() - sessionStartTime) * 1000.0)
+    }
+
+    private func recordInternalLog(_ message: String) {
+        let line = String(format: "+%06dms [P] %@\n", elapsedMs(), message)
+        logLock.lock()
+        appendLogLineLocked(line)
+        logLock.unlock()
+    }
+
     private func recordChiakiLog(level: ChiakiLogLevel, message: String) {
         let levelChar = String(UnicodeScalar(UInt8(chiaki_log_level_char(level))))
-        let line = "[\(levelChar)] \(message)\n"
+        let line = String(format: "+%06dms [%@] %@\n", elapsedMs(), levelChar, message)
         logLock.lock()
         if level == CHIAKI_LOG_ERROR {
             lastChiakiError = message
         }
-        if let data = line.data(using: .utf8) {
-            if let handle = try? FileHandle(forWritingTo: chiakiLogURL) {
-                handle.seekToEndOfFile()
-                handle.write(data)
-                try? handle.close()
-            } else {
-                try? data.write(to: chiakiLogURL)
+        appendLogLineLocked(line)
+        logLock.unlock()
+
+        // Surface key internal libchiaki milestones in the bootup UI while still connecting
+        lifecycleLock.lock()
+        let stillConnecting = !isStopped && !hasEnteredConnected && sessionInitialized
+        lifecycleLock.unlock()
+
+        if stillConnecting {
+            let lower = message.lowercased()
+            if lower.contains("punching hole for data") || lower.contains("data connection") && lower.contains("candidate") {
+                emitState(.connecting("Punching NAT hole (video stream)…"))
+            } else if lower.contains("takion") && lower.contains("connected") {
+                emitState(.connecting("Starting video stream…"))
             }
         }
+    }
+
+    private func appendLogLineLocked(_ line: String) {
+        guard let data = line.data(using: .utf8) else { return }
+        if let handle = try? FileHandle(forWritingTo: chiakiLogURL) {
+            handle.seekToEndOfFile()
+            handle.write(data)
+            try? handle.close()
+        } else {
+            try? data.write(to: chiakiLogURL)
+        }
+    }
+
+    private func currentLastChiakiError() -> String? {
+        logLock.lock()
+        defer { logLock.unlock() }
+        return lastChiakiError
+    }
+
+    private func clearLastChiakiError() {
+        logLock.lock()
+        lastChiakiError = nil
         logLock.unlock()
     }
+
+    // MARK: - Connection Sequence
 
     private func connectSequence() async {
         var targetHost = registration.host
@@ -131,68 +212,112 @@ final class PlayStationSession: StreamSession {
                 return
             }
 
-            emitState(.connecting("Refreshing PSN token…"))
+            emitState(.connecting("Checking PSN credentials…"))
+            let accessToken: String
             do {
                 let tokens = try await psnAuth.getValidTokens(forAccountId: ownerAccountId)
-
-                emitState(.connecting("Initializing PSN remote session…"))
-                let hp: ChiakiHolepunchSession? = tokens.accessToken.withCString { tokenPtr in
-                    chiaki_holepunch_session_init(tokenPtr, &chiakiLog)
-                }
-                guard let hp else {
-                    emitState(.failed("Failed to initialize PSN holepunch session"))
-                    return
-                }
-                holepunchSession = hp
-                activeHolepunch = hp
-
-                emitState(.connecting("Waking PS5 & punching NAT hole…"))
-                _ = chiaki_holepunch_upnp_discover(hp)
-
-                var err = chiaki_holepunch_session_create(hp)
-                guard err == CHIAKI_ERR_SUCCESS else {
-                    emitState(.failed("PSN session create failed: \(String(cString: chiaki_error_string(err)))"))
-                    return
-                }
-
-                err = holepunch_session_create_offer(hp)
-                guard err == CHIAKI_ERR_SUCCESS else {
-                    emitState(.failed("PSN offer creation failed: \(String(cString: chiaki_error_string(err)))"))
-                    return
-                }
-
-                let duidBytes = Self.parseHexBytes(duidHex)
-                let consoleType = registration.isPS5 ? CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5 : CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS4
-                err = duidBytes.withUnsafeBytes { raw in
-                    chiaki_holepunch_session_start(hp, raw.bindMemory(to: UInt8.self).baseAddress, consoleType)
-                }
-                guard err == CHIAKI_ERR_SUCCESS else {
-                    emitState(.failed("PSN session start failed: \(String(cString: chiaki_error_string(err)))"))
-                    return
-                }
-
-                err = chiaki_holepunch_session_punch_hole(hp, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL)
-                guard err == CHIAKI_ERR_SUCCESS else {
-                    emitState(.failed("PSN control holepunch failed: \(String(cString: chiaki_error_string(err)))"))
-                    return
-                }
-
-                var ipBuf = [CChar](repeating: 0, count: 64)
-                chiaki_get_ps_selected_addr(hp, &ipBuf)
-                let selectedIP = String(cString: ipBuf)
-                if !selectedIP.isEmpty {
-                    targetHost = selectedIP
-                    resolvedHost = selectedIP
-                }
-                rudpSock = chiaki_get_holepunch_sock(hp, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL)
+                accessToken = tokens.accessToken
             } catch {
-                emitState(.failed(error.localizedDescription))
+                if !isSessionStopped() {
+                    emitState(.failed(error.localizedDescription))
+                }
                 return
             }
+
+            guard !isSessionStopped() else { return }
+
+            // Fast 350ms SSDP pre-check so routers without UPnP don't burn 7.0s inside miniupnpc
+            let hasUPnP = Self.hasLocalUPnPIGD(timeoutMs: 350)
+            recordInternalLog("Fast SSDP UPnP pre-check: \(hasUPnP ? "IGD found" : "no IGD, skipping 7s UPnP wait")")
+
+            let maxWakeAttempts = 2
+            var attempt = 1
+            var useTURNRelay = false
+            var didFallbackToTURN = false
+            var punchedOK = false
+
+            while attempt <= maxWakeAttempts && !isSessionStopped() {
+                clearLastChiakiError()
+                let isRetry = attempt > 1 || useTURNRelay
+                var turnCreds: CloudflareTURNCredentials? = nil
+                if useTURNRelay {
+                    emitState(.connecting("Connecting to Cloudflare relay…"))
+                    do {
+                        turnCreds = try await Self.mintCloudflareTURNCredentials()
+                        recordInternalLog("Minted Cloudflare TURN credentials (turn.cloudflare.com:3478)")
+                    } catch {
+                        if !isSessionStopped() {
+                            emitState(.failed("Direct NAT blocked and Cloudflare relay failed: \(error.localizedDescription)"))
+                        }
+                        return
+                    }
+                }
+
+                let outcome = await runPSNHolepunchAttempt(
+                    accessToken: accessToken,
+                    duidHex: duidHex,
+                    runUPnP: hasUPnP && !useTURNRelay,
+                    isRetry: isRetry,
+                    turnCreds: turnCreds
+                )
+
+                switch outcome {
+                case .success(let hp, let selectedIP, let sock):
+                    activeHolepunch = hp
+                    if !selectedIP.isEmpty {
+                        targetHost = selectedIP
+                        resolvedHost = selectedIP
+                    }
+                    rudpSock = sock
+                    punchedOK = true
+
+                case .retryableWakeTimeout(let hp, let detail):
+                    finalizeUnownedHolepunch(hp)
+                    if attempt < maxWakeAttempts && !isSessionStopped() {
+                        recordInternalLog("Wake attempt \(attempt) timed out (\(detail)); retrying in 3s")
+                        emitState(.connecting("Still waking \(registration.name) — retrying…"))
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                        attempt += 1
+                    } else if !isSessionStopped() {
+                        emitState(.failed("\(registration.name) didn't respond to wake signal (\(detail)). Make sure Rest Mode network wake is enabled."))
+                        return
+                    }
+
+                case .natBlocked(let hp, let detail):
+                    finalizeUnownedHolepunch(hp)
+                    if !didFallbackToTURN && Self.hasCloudflareTURNConfig() && !isSessionStopped() {
+                        didFallbackToTURN = true
+                        useTURNRelay = true
+                        recordInternalLog("Direct CTRL holepunch blocked (\(detail)); falling back to Cloudflare TURN relay")
+                        emitState(.connecting("Direct NAT blocked — switching to relay…"))
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    } else if !isSessionStopped() {
+                        emitState(.failed("Could not punch NAT hole to \(registration.name) (\(detail)). Router or ISP CGNAT may be blocking UDP."))
+                        return
+                    }
+
+                case .fatal(let hp, let message):
+                    finalizeUnownedHolepunch(hp)
+                    if !isSessionStopped() {
+                        emitState(.failed(message))
+                    }
+                    return
+                }
+
+                if punchedOK { break }
+            }
+
+            guard punchedOK, !isSessionStopped() else { return }
         }
 
-        guard !isStopped else { return }
-        emitState(.connecting("Starting stream from \(registration.name)…"))
+        guard !isSessionStopped() else {
+            if let hp = activeHolepunch {
+                finalizeUnownedHolepunch(hp)
+            }
+            return
+        }
+
+        emitState(.connecting("Authenticating with \(registration.name)…"))
 
         var connectInfo = ChiakiConnectInfo()
         connectInfo.ps5 = registration.isPS5
@@ -211,6 +336,12 @@ final class PlayStationSession: StreamSession {
             CHIAKI_VIDEO_FPS_PRESET_60
         )
         connectInfo.video_profile.codec = registration.isPS5 ? CHIAKI_CODEC_H265 : CHIAKI_CODEC_H264
+        // Cap initial bitrate over PSN Internet (WAN) to avoid oversized IDR UDP bursts
+        // triggering an FEC failure / black-screen loop on residential links.
+        if activeHolepunch != nil && (connectInfo.video_profile.bitrate == 0 || connectInfo.video_profile.bitrate > 10_000) {
+            connectInfo.video_profile.bitrate = 10_000
+        }
+        recordInternalLog("Video profile: \(connectInfo.video_profile.width)x\(connectInfo.video_profile.height)@\(connectInfo.video_profile.max_fps) bitrate=\(connectInfo.video_profile.bitrate)kbps wan=\(activeHolepunch != nil)")
 
         // Fill regist_key (16 bytes, zero-padded)
         let registBytes = Self.decodeRegistKey(registration.registKeyHex)
@@ -239,27 +370,35 @@ final class PlayStationSession: StreamSession {
             }
         }
 
-        // Once passed to chiaki_session_init, libchiaki takes ownership of holepunch_session
-        // and calls chiaki_holepunch_session_fini on both init failure and chiaki_session_fini.
+        // Atomically transfer holepunch ownership to chiaki_session_init unless stop() already ran.
+        lifecycleLock.lock()
+        if isStopped {
+            lifecycleLock.unlock()
+            if let hp = activeHolepunch {
+                finalizeUnownedHolepunch(hp)
+            }
+            return
+        }
         if activeHolepunch != nil {
             holepunchOwnedBySession = true
         }
-
         let initResult: ChiakiErrorCode = targetHost.withCString { hostPtr in
             connectInfo.host = hostPtr
             return chiaki_session_init(&chiakiSession, &connectInfo, &chiakiLog)
         }
-
-        guard initResult == CHIAKI_ERR_SUCCESS else {
+        if initResult != CHIAKI_ERR_SUCCESS {
             if holepunchOwnedBySession {
+                // chiaki_session_init frees holepunch_session on failure
                 holepunchSession = nil
                 holepunchOwnedBySession = false
             }
+            lifecycleLock.unlock()
             let errText = String(cString: chiaki_error_string(initResult))
-            emitState(.failed("libchiaki init failed: \(errText)"))
+            emitState(.failed("PlayStation session init failed: \(errText)"))
             return
         }
         sessionInitialized = true
+        lifecycleLock.unlock()
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
 
@@ -277,6 +416,10 @@ final class PlayStationSession: StreamSession {
         }, selfPtr)
 
         chiaki_opus_decoder_init(&opusDecoder, &chiakiLog)
+        lifecycleLock.lock()
+        opusInitialized = true
+        lifecycleLock.unlock()
+
         chiaki_opus_decoder_set_cb(
             &opusDecoder,
             { channels, rate, user in
@@ -297,53 +440,251 @@ final class PlayStationSession: StreamSession {
         chiaki_opus_decoder_get_sink(&opusDecoder, &audioSink)
         chiaki_session_set_audio_sink(&chiakiSession, &audioSink)
 
+        guard !isSessionStopped() else { return }
+
         let startErr = chiaki_session_start(&chiakiSession)
         guard startErr == CHIAKI_ERR_SUCCESS else {
             let errText = String(cString: chiaki_error_string(startErr))
-            emitState(.failed("libchiaki start failed: \(errText)"))
+            emitState(.failed("PlayStation session start failed: \(errText)"))
             return
         }
 
         startStatsLoop()
     }
 
+    private enum HolepunchAttemptOutcome {
+        case success(ChiakiHolepunchSession, selectedIP: String, rudpSock: UnsafeMutablePointer<chiaki_socket_t>?)
+        case retryableWakeTimeout(ChiakiHolepunchSession, detail: String)
+        case natBlocked(ChiakiHolepunchSession, detail: String)
+        case fatal(ChiakiHolepunchSession?, message: String)
+    }
+
+    private struct CloudflareTURNCredentials {
+        let host: String
+        let port: UInt16
+        let username: String
+        let credential: String
+    }
+
+    private func runPSNHolepunchAttempt(
+        accessToken: String,
+        duidHex: String,
+        runUPnP: Bool,
+        isRetry: Bool,
+        turnCreds: CloudflareTURNCredentials?
+    ) async -> HolepunchAttemptOutcome {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                self.holepunchGroup.enter()
+                defer { self.holepunchGroup.leave() }
+
+                if self.isSessionStopped() {
+                    continuation.resume(returning: .fatal(nil, message: "Cancelled"))
+                    return
+                }
+
+                self.emitState(.connecting(isRetry ? "Reconnecting to PlayStation Network…" : "Connecting to PlayStation Network…"))
+                let hp: ChiakiHolepunchSession? = accessToken.withCString { tokenPtr in
+                    chiaki_holepunch_session_init(tokenPtr, &self.chiakiLog)
+                }
+                guard let hp else {
+                    continuation.resume(returning: .fatal(nil, message: "Failed to initialize PSN remote session"))
+                    return
+                }
+
+                self.lifecycleLock.lock()
+                if self.isStopped {
+                    self.lifecycleLock.unlock()
+                    continuation.resume(returning: .fatal(hp, message: "Cancelled"))
+                    return
+                }
+                self.holepunchSession = hp
+                self.holepunchOwnedBySession = false
+                self.lifecycleLock.unlock()
+
+                if let tc = turnCreds {
+                    tc.host.withCString { hPtr in
+                        tc.username.withCString { uPtr in
+                            tc.credential.withCString { cPtr in
+                                chiaki_holepunch_session_set_turn_relay(hp, hPtr, tc.port, uPtr, cPtr)
+                            }
+                        }
+                    }
+                }
+
+                if runUPnP {
+                    _ = chiaki_holepunch_upnp_discover(hp)
+                    if self.isSessionStopped() {
+                        continuation.resume(returning: .fatal(hp, message: "Cancelled"))
+                        return
+                    }
+                }
+
+                var err = chiaki_holepunch_session_create(hp)
+                if err != CHIAKI_ERR_SUCCESS {
+                    let errStr = String(cString: chiaki_error_string(err))
+                    continuation.resume(returning: .fatal(hp, message: "PSN session create failed: \(errStr)"))
+                    return
+                }
+                if self.isSessionStopped() {
+                    continuation.resume(returning: .fatal(hp, message: "Cancelled"))
+                    return
+                }
+
+                self.emitState(.connecting(isRetry ? "Re-checking network & NAT…" : "Checking network & NAT…"))
+                err = holepunch_session_create_offer(hp)
+                if err != CHIAKI_ERR_SUCCESS {
+                    let errStr = String(cString: chiaki_error_string(err))
+                    continuation.resume(returning: .fatal(hp, message: "Network/STUN check failed: \(errStr)"))
+                    return
+                }
+                if self.isSessionStopped() {
+                    continuation.resume(returning: .fatal(hp, message: "Cancelled"))
+                    return
+                }
+
+                self.emitState(.connecting(isRetry ? "Waking \(self.registration.name) (retry)…" : "Waking \(self.registration.name)…"))
+                let duidBytes = Self.parseHexBytes(duidHex)
+                let consoleType = self.registration.isPS5 ? CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5 : CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS4
+                err = duidBytes.withUnsafeBytes { raw in
+                    chiaki_holepunch_session_start(hp, raw.bindMemory(to: UInt8.self).baseAddress, consoleType)
+                }
+                if err != CHIAKI_ERR_SUCCESS {
+                    if self.isSessionStopped() {
+                        continuation.resume(returning: .fatal(hp, message: "Cancelled"))
+                        return
+                    }
+                    let errStr = String(cString: chiaki_error_string(err))
+                    let lastErr = self.currentLastChiakiError() ?? ""
+                    if lastErr.contains("HTTP code 404") {
+                        continuation.resume(returning: .fatal(
+                            hp,
+                            message: "Couldn't reach \(self.registration.name) (HTTP 404). Make sure it's in Rest Mode with network wake enabled and linked to this PSN account."
+                        ))
+                        return
+                    }
+                    // Cold Rest Mode wakes often barely miss libchiaki's 30s cutoff ("Host is down" / timeout)
+                    let isWakeTimeout =
+                        err == CHIAKI_ERR_TIMEOUT ||
+                        errStr.lowercased().contains("host is down") ||
+                        errStr.lowercased().contains("timed out") ||
+                        lastErr.lowercased().contains("timed out")
+                    if isWakeTimeout {
+                        continuation.resume(returning: .retryableWakeTimeout(hp, detail: errStr))
+                        return
+                    }
+                    let detail = lastErr.isEmpty ? errStr : "\(errStr) — \(lastErr)"
+                    continuation.resume(returning: .fatal(hp, message: "Failed to wake \(self.registration.name): \(detail)"))
+                    return
+                }
+                if self.isSessionStopped() {
+                    continuation.resume(returning: .fatal(hp, message: "Cancelled"))
+                    return
+                }
+
+                self.emitState(.connecting(turnCreds != nil ? "Connecting via Cloudflare relay…" : "Punching NAT hole (control)…"))
+                err = chiaki_holepunch_session_punch_hole(hp, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL)
+                if err != CHIAKI_ERR_SUCCESS {
+                    if self.isSessionStopped() {
+                        continuation.resume(returning: .fatal(hp, message: "Cancelled"))
+                        return
+                    }
+                    let errStr = String(cString: chiaki_error_string(err))
+                    continuation.resume(returning: .natBlocked(hp, detail: errStr))
+                    return
+                }
+
+                var ipBuf = [CChar](repeating: 0, count: 64)
+                chiaki_get_ps_selected_addr(hp, &ipBuf)
+                let selectedIP = String(cString: ipBuf)
+                let sock = chiaki_get_holepunch_sock(hp, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL)
+                continuation.resume(returning: .success(hp, selectedIP: selectedIP, rudpSock: sock))
+            }
+        }
+    }
+
+    private func finalizeUnownedHolepunch(_ hp: ChiakiHolepunchSession?) {
+        guard let hp else { return }
+        lifecycleLock.lock()
+        let shouldFini: Bool
+        if holepunchSession == hp && !holepunchOwnedBySession {
+            holepunchSession = nil
+            shouldFini = true
+        } else {
+            shouldFini = false
+        }
+        lifecycleLock.unlock()
+
+        if shouldFini {
+            chiaki_holepunch_session_fini(hp)
+        }
+    }
+
+    // MARK: - Stop & Thread-Safe Teardown
+
     func stop() {
-        guard !isStopped else { return }
+        lifecycleLock.lock()
+        if isStopped {
+            lifecycleLock.unlock()
+            return
+        }
         isStopped = true
+        let activeHP = holepunchSession
+        let sessInit = sessionInitialized
+        lifecycleLock.unlock()
+
         connectTask?.cancel()
         statsTask?.cancel()
         audioPlayer.stop()
         decoder.invalidate()
 
-        if let hp = holepunchSession {
-            chiaki_holepunch_main_thread_cancel(hp, true)
+        // Unblock any in-flight C holepunch or session calls immediately
+        if let activeHP {
+            chiaki_holepunch_main_thread_cancel(activeHP, true)
         }
-
-        if sessionInitialized {
+        if sessInit {
             chiaki_session_stop(&chiakiSession)
-            chiaki_session_join(&chiakiSession)
-            chiaki_session_fini(&chiakiSession)
-            chiaki_opus_decoder_fini(&opusDecoder)
-            sessionInitialized = false
-            if holepunchOwnedBySession {
-                holepunchSession = nil
-                holepunchOwnedBySession = false
-            }
         }
 
-        if let hp = holepunchSession {
-            if !holepunchOwnedBySession {
-                chiaki_holepunch_session_fini(hp)
+        // Wait for any in-flight holepunch worker to exit before freeing C handles
+        teardownQueue.async { [weak self] in
+            guard let self else { return }
+            self.holepunchGroup.wait()
+
+            self.lifecycleLock.lock()
+            let needSessionFini = self.sessionInitialized
+            let needOpusFini = self.opusInitialized
+            let unownedHP = (!self.holepunchOwnedBySession) ? self.holepunchSession : nil
+            self.sessionInitialized = false
+            self.opusInitialized = false
+            self.holepunchSession = nil
+            self.holepunchOwnedBySession = false
+            self.lifecycleLock.unlock()
+
+            if needSessionFini {
+                chiaki_session_stop(&self.chiakiSession)
+                chiaki_session_join(&self.chiakiSession)
+                chiaki_session_fini(&self.chiakiSession)
             }
-            holepunchSession = nil
-            holepunchOwnedBySession = false
+            if needOpusFini {
+                chiaki_opus_decoder_fini(&self.opusDecoder)
+            }
+            if let unownedHP {
+                chiaki_holepunch_session_fini(unownedHP)
+            }
         }
 
         emitState(.idle)
     }
 
+    // MARK: - Input & Events
+
     func updateGamepadState(_ state: GamepadState) {
-        guard sessionInitialized, !isStopped else { return }
+        lifecycleLock.lock()
+        let active = sessionInitialized && !isStopped
+        lifecycleLock.unlock()
+        guard active else { return }
+
         var cs = ChiakiControllerState()
         chiaki_controller_state_set_idle(&cs)
 
@@ -376,7 +717,11 @@ final class PlayStationSession: StreamSession {
     }
 
     func submitLoginPIN(_ pin: String) {
-        guard sessionInitialized, !isStopped else { return }
+        lifecycleLock.lock()
+        let active = sessionInitialized && !isStopped
+        lifecycleLock.unlock()
+        guard active else { return }
+
         let bytes = Array(pin.utf8)
         guard !bytes.isEmpty else { return }
         bytes.withUnsafeBufferPointer { ptr in
@@ -388,8 +733,13 @@ final class PlayStationSession: StreamSession {
     private func handleChiakiEvent(_ event: ChiakiEvent) {
         switch event.type {
         case CHIAKI_EVENT_CONNECTED:
+            lifecycleLock.lock()
+            hasEnteredConnected = true
+            lifecycleLock.unlock()
+            recordInternalLog("CHIAKI_EVENT_CONNECTED")
             emitState(.connected)
         case CHIAKI_EVENT_REGIST:
+            emitState(.connecting("Saving registration keys…"))
             // Persist auto-registered PSN console keys for faster future reconnects
             var hostInfo = event.host
             let registKeyData = withUnsafeBytes(of: &hostInfo.rp_regist_key) { Data($0) }
@@ -414,23 +764,20 @@ final class PlayStationSession: StreamSession {
             emitState(.needsLoginPIN(pinIncorrect: event.login_pin_request.pin_incorrect))
         case CHIAKI_EVENT_QUIT:
             let reason = event.quit.reason
-            if reason != CHIAKI_QUIT_REASON_STOPPED {
+            if reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE {
+                emitState(.failed("Another Remote Play session is already active on \(registration.name)."))
+            } else if reason != CHIAKI_QUIT_REASON_STOPPED {
                 var text = String(cString: chiaki_quit_reason_string(reason))
                 if let reasonStrPtr = event.quit.reason_str {
                     let detail = String(cString: reasonStrPtr)
                     if !detail.isEmpty {
                         text += " (\(detail))"
                     }
-                } else {
-                    logLock.lock()
-                    let errLine = lastChiakiError
-                    logLock.unlock()
-                    if let errLine, !errLine.isEmpty {
-                        text += " — \(errLine)"
-                    }
+                } else if let errLine = currentLastChiakiError(), !errLine.isEmpty {
+                    text += " — \(errLine)"
                 }
                 emitState(.failed(text))
-            } else if !isStopped {
+            } else if !isSessionStopped() {
                 emitState(.failed("Console closed the connection before stream started."))
             } else {
                 emitState(.idle)
@@ -444,7 +791,12 @@ final class PlayStationSession: StreamSession {
         statsTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard let self, !self.isStopped, self.sessionInitialized else { return }
+                guard let self else { return }
+                self.lifecycleLock.lock()
+                let active = !self.isStopped && self.sessionInitialized
+                self.lifecycleLock.unlock()
+                guard active else { return }
+
                 var stats = StreamStats()
                 stats.rttMs = Double(self.chiakiSession.rtt_us) / 1000.0
                 stats.fps = self.measuredFps
@@ -465,6 +817,102 @@ final class PlayStationSession: StreamSession {
         DispatchQueue.main.async {
             callback?(state)
         }
+    }
+
+    // MARK: - Helpers
+
+    private static func loadCloudflareTURNConfig() -> (keyId: String, apiToken: String)? {
+        if let envKey = ProcessInfo.processInfo.environment["CF_TURN_KEY_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envKey.isEmpty,
+           let envTok = ProcessInfo.processInfo.environment["CF_TURN_API_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envTok.isEmpty {
+            return (envKey, envTok)
+        }
+        struct CFTurnConfig: Decodable {
+            let keyId: String
+            let apiToken: String
+        }
+        let cfgURL = PlaybitsStorage.fileURL("cf_turn.json")
+        guard let data = try? Data(contentsOf: cfgURL),
+              let cfg = try? JSONDecoder().decode(CFTurnConfig.self, from: data),
+              !cfg.keyId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !cfg.apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return (cfg.keyId.trimmingCharacters(in: .whitespacesAndNewlines), cfg.apiToken.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static func hasCloudflareTURNConfig() -> Bool {
+        loadCloudflareTURNConfig() != nil
+    }
+
+    private static func mintCloudflareTURNCredentials() async throws -> CloudflareTURNCredentials {
+        guard let cfg = loadCloudflareTURNConfig() else {
+            throw NSError(domain: "CFTurn", code: 1, userInfo: [NSLocalizedDescriptionKey: "Cloudflare TURN is not configured."])
+        }
+        var req = URLRequest(url: URL(string: "https://rtc.live.cloudflare.com/v1/turn/keys/\(cfg.keyId)/credentials/generate-ice-servers")!)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.setValue("Bearer \(cfg.apiToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Playbits/1.0", forHTTPHeaderField: "User-Agent")
+        req.httpBody = Data("{\"ttl\":7200}".utf8)
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code) else {
+            let text = String(data: data, encoding: .utf8) ?? ""
+            throw NSError(domain: "CFTurn", code: code, userInfo: [NSLocalizedDescriptionKey: "Cloudflare TURN HTTP \(code): \(text)"])
+        }
+        struct IceEntry: Decodable {
+            let username: String?
+            let credential: String?
+        }
+        struct IceResp: Decodable {
+            let iceServers: [IceEntry]
+        }
+        let decoded = try JSONDecoder().decode(IceResp.self, from: data)
+        guard let entry = decoded.iceServers.first(where: { $0.username != nil && $0.credential != nil }),
+              let user = entry.username, let cred = entry.credential
+        else {
+            throw NSError(domain: "CFTurn", code: 2, userInfo: [NSLocalizedDescriptionKey: "Missing TURN credentials in Cloudflare response"])
+        }
+        return CloudflareTURNCredentials(host: "turn.cloudflare.com", port: 3478, username: user, credential: cred)
+    }
+
+    /// Fast SSDP multicast probe (default 350ms) to check if a UPnP Internet Gateway Device
+    /// exists on the local LAN before invoking libchiaki's blocking 7s miniupnpc discovery.
+    private static func hasLocalUPnPIGD(timeoutMs: Int = 350) -> Bool {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+
+        var tv = timeval(tv_sec: 0, tv_usec: Int32(min(max(timeoutMs, 100), 999) * 1000))
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(1900).bigEndian
+        inet_pton(AF_INET, "239.255.255.250", &addr.sin_addr)
+
+        let msearch =
+            "M-SEARCH * HTTP/1.1\r\n" +
+            "HOST: 239.255.255.250:1900\r\n" +
+            "MAN: \"ssdp:discover\"\r\n" +
+            "MX: 1\r\n" +
+            "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+        let bytes = Array(msearch.utf8)
+
+        let sent = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                sendto(fd, bytes, bytes.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard sent > 0 else { return false }
+
+        var buf = [UInt8](repeating: 0, count: 1024)
+        let received = recv(fd, &buf, buf.count, 0)
+        return received > 0
     }
 
     private static func parseHexBytes(_ hex: String) -> Data {
