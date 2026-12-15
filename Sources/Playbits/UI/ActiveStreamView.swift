@@ -125,6 +125,10 @@ struct ActiveStreamView: View {
             }
             Text(appState.filterSettings.useMetalFX ? "MetalFX" : "Metal")
                 .foregroundStyle(.cyan)
+            if appState.filterSettings.frameGen && FrameInterpolatorSupport.isSupported {
+                Text("2x FG")
+                    .foregroundStyle(.purple)
+            }
             #if os(macOS)
             Text(keyboardMouse.isMouseCaptured ? "Mouse Locked · Esc" : "Click to lock mouse")
                 .foregroundStyle(keyboardMouse.isMouseCaptured ? .white.opacity(0.65) : .white.opacity(0.85))
@@ -154,6 +158,9 @@ struct ActiveStreamView: View {
             }
 
             Toggle("MetalFX Spatial Upscaling", isOn: $appState.filterSettings.useMetalFX)
+            if FrameInterpolatorSupport.isSupported {
+                Toggle("Frame Generation (2x)", isOn: $appState.filterSettings.frameGen)
+            }
             Toggle("Fill Screen (No Black Bars)", isOn: $appState.filterSettings.fillScreen)
             Toggle("Show Debug Overlay", isOn: $appState.showDebugOverlay)
             Toggle("H.264 Debanding", isOn: $appState.filterSettings.deband)

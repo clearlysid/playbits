@@ -6,6 +6,7 @@ import MetalKit
 
 public struct MetalFilterSettings: Equatable, Sendable {
     public var useMetalFX: Bool = true
+    public var frameGen: Bool = false
     public var fillScreen: Bool = false
     public var sharpening: Float = 0.45   // 0.0 ... 1.0 (AMD FidelityFX CAS)
     public var deband: Bool = true
@@ -52,8 +53,17 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     private let frameLock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
     private weak var mtkView: MTKView?
+    private var frameInterpolator: AnyObject?
 
-    var settings = MetalFilterSettings()
+    var settings = MetalFilterSettings() {
+        didSet {
+            #if !targetEnvironment(simulator)
+            if oldValue.frameGen && !settings.frameGen, #available(macOS 15.4, iOS 26.0, *) {
+                (frameInterpolator as? FrameInterpolator)?.reset()
+            }
+            #endif
+        }
+    }
 
     init?(mtkView: MTKView) {
         guard
@@ -81,6 +91,26 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     }
 
     func enqueue(pixelBuffer: CVPixelBuffer) {
+        #if !targetEnvironment(simulator)
+        if settings.frameGen, #available(macOS 15.4, iOS 26.0, *), FrameInterpolatorSupport.isSupported {
+            let interp: FrameInterpolator
+            if let existing = frameInterpolator as? FrameInterpolator {
+                interp = existing
+            } else {
+                let created = FrameInterpolator { [weak self] outputBuffer in
+                    self?.present(pixelBuffer: outputBuffer)
+                }
+                frameInterpolator = created
+                interp = created
+            }
+            interp.enqueue(pixelBuffer)
+            return
+        }
+        #endif
+        present(pixelBuffer: pixelBuffer)
+    }
+
+    private func present(pixelBuffer: CVPixelBuffer) {
         frameLock.lock()
         latestPixelBuffer = pixelBuffer
         frameLock.unlock()
