@@ -11,6 +11,7 @@ struct GFNAuthTokens: Codable, Sendable {
     var userId: String?
     var displayName: String?
     var email: String?
+    var customName: String?
 
     var isExpired: Bool {
         Date().timeIntervalSince1970 >= (expiresAt - 600)
@@ -73,6 +74,24 @@ final class GFNAuthManager {
 
     var currentUserName: String? {
         loadTokens()?.displayName ?? loadTokens()?.email
+    }
+
+    var cardDisplayName: String {
+        if let custom = loadTokens()?.customName?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        if let user = loadTokens()?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !user.isEmpty {
+            let first = user.split(separator: " ").first.map(String.init) ?? user
+            return "\(first)'s GeForce NOW"
+        }
+        return "GeForce NOW"
+    }
+
+    func setCustomName(_ name: String) {
+        guard var tokens = loadTokens() else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        tokens.customName = trimmed.isEmpty ? nil : trimmed
+        saveTokens(tokens)
     }
 
     static var stableDeviceId: String {
@@ -307,7 +326,8 @@ final class GFNAuthManager {
             authClientId: current.authClientId,
             userId: current.userId,
             displayName: current.displayName,
-            email: current.email
+            email: current.email,
+            customName: current.customName
         )
     }
 

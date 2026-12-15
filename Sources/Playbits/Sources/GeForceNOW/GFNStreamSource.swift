@@ -26,7 +26,7 @@ final class GFNStreamSource: StreamSource {
         return [
             StreamConsole(
                 id: Self.hubConsoleId,
-                name: "GeForce NOW",
+                name: auth.cardDisplayName,
                 model: "Cloud Gaming",
                 platform: .geforceNow,
                 powerState: "Ready",

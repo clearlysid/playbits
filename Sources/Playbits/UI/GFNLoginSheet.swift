@@ -14,6 +14,7 @@ struct GFNLoginSheet: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var authTask: Task<Void, Never>?
+    @State private var cardName: String = GFNAuthManager.shared.cardDisplayName
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -51,6 +52,16 @@ struct GFNLoginSheet: View {
                 }
                 .padding(14)
                 .background(RoundedRectangle(cornerRadius: 12).fill(.white.opacity(0.07)))
+
+                HStack(spacing: 8) {
+                    TextField("Card name (e.g. Sid's GeForce NOW)", text: $cardName)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Save") {
+                        GFNAuthManager.shared.setCustomName(cardName)
+                        Task { await appState.refreshConsoles() }
+                    }
+                    .buttonStyle(.bordered)
+                }
 
                 HStack {
                     Button("Sign Out", role: .destructive) {
