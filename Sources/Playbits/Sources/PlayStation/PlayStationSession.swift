@@ -226,28 +226,37 @@ final class PlayStationSession: StreamSession {
 
             guard !isSessionStopped() else { return }
 
-            // Fast 350ms SSDP pre-check so routers without UPnP don't burn 7.0s inside miniupnpc
-            let hasUPnP = Self.hasLocalUPnPIGD(timeoutMs: 350)
-            recordInternalLog("Fast SSDP UPnP pre-check: \(hasUPnP ? "IGD found" : "no IGD, skipping 7s UPnP wait")")
+            let hasTURNConfig = Self.hasCloudflareTURNConfig()
+            var useTURNRelay = hasTURNConfig && Self.prefersTURN(for: duidHex)
+            var didFallbackToTURN = useTURNRelay
+
+            // Fast 350ms SSDP pre-check only needed for direct P2P (TURN bypasses UPnP/STUN)
+            let hasUPnP: Bool
+            if useTURNRelay {
+                hasUPnP = false
+                recordInternalLog("Sticky TURN active for \(registration.name); skipping direct P2P & UPnP")
+            } else {
+                hasUPnP = Self.hasLocalUPnPIGD(timeoutMs: 350)
+                recordInternalLog("Fast SSDP UPnP pre-check: \(hasUPnP ? "IGD found" : "no IGD, skipping 7s UPnP wait")")
+            }
 
             let maxWakeAttempts = 2
             var attempt = 1
-            var useTURNRelay = false
-            var didFallbackToTURN = false
             var punchedOK = false
 
             while attempt <= maxWakeAttempts && !isSessionStopped() {
                 clearLastChiakiError()
-                let isRetry = attempt > 1 || useTURNRelay
+                let isRetry = attempt > 1 || (useTURNRelay && !Self.prefersTURN(for: duidHex))
                 var turnCreds: CloudflareTURNCredentials? = nil
                 if useTURNRelay {
                     emitState(.connecting("Connecting to Cloudflare relay…"))
                     do {
-                        turnCreds = try await Self.mintCloudflareTURNCredentials()
-                        recordInternalLog("Minted Cloudflare TURN credentials (turn.cloudflare.com:3478)")
+                        let (creds, fromCache) = try await Self.getOrMintCloudflareTURNCredentials()
+                        turnCreds = creds
+                        recordInternalLog("\(fromCache ? "Using cached" : "Minted") Cloudflare TURN credentials (\(creds.host):\(creds.port))")
                     } catch {
                         if !isSessionStopped() {
-                            emitState(.failed("Direct NAT blocked and Cloudflare relay failed: \(error.localizedDescription)"))
+                            emitState(.failed("Cloudflare relay failed: \(error.localizedDescription)"))
                         }
                         return
                     }
@@ -270,13 +279,14 @@ final class PlayStationSession: StreamSession {
                     }
                     rudpSock = sock
                     punchedOK = true
+                    Self.setPrefersTURN(useTURNRelay, for: duidHex)
 
                 case .retryableWakeTimeout(let hp, let detail):
                     finalizeUnownedHolepunch(hp)
                     if attempt < maxWakeAttempts && !isSessionStopped() {
-                        recordInternalLog("Wake attempt \(attempt) timed out (\(detail)); retrying in 3s")
+                        recordInternalLog("Wake attempt \(attempt) timed out (\(detail)); retrying in 2s")
                         emitState(.connecting("Still waking \(registration.name) — retrying…"))
-                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
                         attempt += 1
                     } else if !isSessionStopped() {
                         emitState(.failed("\(registration.name) didn't respond to wake signal (\(detail)). Make sure Rest Mode network wake is enabled."))
@@ -285,13 +295,17 @@ final class PlayStationSession: StreamSession {
 
                 case .natBlocked(let hp, let detail):
                     finalizeUnownedHolepunch(hp)
-                    if !didFallbackToTURN && Self.hasCloudflareTURNConfig() && !isSessionStopped() {
+                    if !didFallbackToTURN && hasTURNConfig && !isSessionStopped() {
                         didFallbackToTURN = true
                         useTURNRelay = true
                         recordInternalLog("Direct CTRL holepunch blocked (\(detail)); falling back to Cloudflare TURN relay")
                         emitState(.connecting("Direct NAT blocked — switching to relay…"))
-                        try? await Task.sleep(nanoseconds: 1_000_000_000)
                     } else if !isSessionStopped() {
+                        if useTURNRelay {
+                            // Clear sticky TURN if relay itself failed so next run can re-evaluate
+                            Self.setPrefersTURN(false, for: duidHex)
+                            Self.invalidateCachedTURNCredentials()
+                        }
                         emitState(.failed("Could not punch NAT hole to \(registration.name) (\(detail)). Router or ISP CGNAT may be blocking UDP."))
                         return
                     }
@@ -839,6 +853,52 @@ final class PlayStationSession: StreamSession {
               !cfg.apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return nil }
         return (cfg.keyId.trimmingCharacters(in: .whitespacesAndNewlines), cfg.apiToken.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static let turnCacheLock = NSLock()
+    private static var cachedTURNCreds: (creds: CloudflareTURNCredentials, expiresAt: Date)? = nil
+
+    private static func stickyTURNKey(for duidHex: String) -> String {
+        "playbits.ps.prefersTURN.\(duidHex.lowercased())"
+    }
+
+    private static func prefersTURN(for duidHex: String) -> Bool {
+        let ts = UserDefaults.standard.double(forKey: stickyTURNKey(for: duidHex))
+        guard ts > 0 else { return false }
+        // Re-evaluate direct P2P once every 7 days in case router/ISP changed
+        return Date().timeIntervalSince1970 - ts < 7 * 24 * 3600
+    }
+
+    private static func setPrefersTURN(_ prefers: Bool, for duidHex: String) {
+        let key = stickyTURNKey(for: duidHex)
+        if prefers {
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    private static func invalidateCachedTURNCredentials() {
+        turnCacheLock.lock()
+        cachedTURNCreds = nil
+        turnCacheLock.unlock()
+    }
+
+    private static func getOrMintCloudflareTURNCredentials() async throws -> (CloudflareTURNCredentials, Bool) {
+        turnCacheLock.lock()
+        if let entry = cachedTURNCreds, entry.expiresAt > Date() {
+            let creds = entry.creds
+            turnCacheLock.unlock()
+            return (creds, true)
+        }
+        turnCacheLock.unlock()
+
+        let creds = try await mintCloudflareTURNCredentials()
+        turnCacheLock.lock()
+        // Tokens are minted with ttl=7200s (2h); cache for 90 minutes.
+        cachedTURNCreds = (creds, Date().addingTimeInterval(5400))
+        turnCacheLock.unlock()
+        return (creds, false)
     }
 
     private static func hasCloudflareTURNConfig() -> Bool {

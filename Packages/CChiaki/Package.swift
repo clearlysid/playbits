@@ -13,8 +13,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "CChiaki",
-            url: "https://github.com/clearlysid/playbits/releases/download/chiaki-v2/CChiaki.xcframework.zip",
-            checksum: "9e8fc37dc2545c30397ad35d2a06a416bd0bf2c0a6e721c9bb7653fce459a0d9"
+            url: "https://github.com/clearlysid/playbits/releases/download/chiaki-v3/CChiaki.xcframework.zip",
+            checksum: "0e740a5dff5c0ad73e90df06a9acc311cc6eb11d429b9b80fb43919f44cde4ef"
         )
     ]
 )

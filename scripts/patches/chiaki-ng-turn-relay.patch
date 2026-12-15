@@ -1,3 +1,16 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 70d81a7..b60aca2 100755
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -55,7 +55,7 @@ include(CPack)
+ 
+ set(CHIAKI_IS_SWITCH ${NSWITCH})
+ 
+-if(APPLE)
++if(APPLE AND NOT IOS)
+ 	if(CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64")
+ 		# The app bundles Homebrew's libraries, which are built for the macOS they were installed on,
+ 		# so the app can't run on anything older than the build machine's macOS; say so in Info.plist
 diff --git a/lib/CMakeLists.txt b/lib/CMakeLists.txt
 index ba0a79b..2827bfc 100644
 --- a/lib/CMakeLists.txt
@@ -43,8 +56,38 @@ index c7cc772..cccd4f6 100644
      /**
   *
   * Sets the number of ports to use for port guessing NAT traversal.
+diff --git a/lib/include/chiaki/session.h b/lib/include/chiaki/session.h
+index e90ecea..2a148f6 100644
+--- a/lib/include/chiaki/session.h
++++ b/lib/include/chiaki/session.h
+@@ -262,6 +262,7 @@ typedef struct chiaki_session_t
+ 	bool ctrl_failed;
+ 	bool ctrl_session_id_received;
+ 	bool ctrl_login_pin_requested;
++	bool ctrl_login_succeeded;
+ 	bool ctrl_first_heartbeat_received;
+ 	bool login_pin_entered;
+ 	bool psn_regist_succeeded;
+diff --git a/lib/src/ctrl.c b/lib/src/ctrl.c
+index 7b1ce49..69f3b6f 100644
+--- a/lib/src/ctrl.c
++++ b/lib/src/ctrl.c
+@@ -1077,6 +1077,13 @@ static void ctrl_message_received_login(ChiakiCtrl *ctrl, uint8_t *payload, size
+ 		case CTRL_LOGIN_STATE_SUCCESS:
+ 			CHIAKI_LOGI(ctrl->session->log, "Ctrl received Login message: success");
+ 			ctrl->login_pin_requested = false;
++			{
++				ChiakiErrorCode err = chiaki_mutex_lock(&ctrl->session->state_mutex);
++				assert(err == CHIAKI_ERR_SUCCESS);
++				ctrl->session->ctrl_login_succeeded = true;
++				chiaki_mutex_unlock(&ctrl->session->state_mutex);
++				chiaki_cond_signal(&ctrl->session->state_cond);
++			}
+ 			break;
+ 		case CTRL_LOGIN_STATE_PIN_INCORRECT:
+ 			CHIAKI_LOGI(ctrl->session->log, "Ctrl received Login message: PIN incorrect");
 diff --git a/lib/src/remote/holepunch.c b/lib/src/remote/holepunch.c
-index d5104d1..cf0a453 100644
+index d5104d1..be6fb88 100644
 --- a/lib/src/remote/holepunch.c
 +++ b/lib/src/remote/holepunch.c
 @@ -73,6 +73,7 @@
@@ -55,7 +98,60 @@ index d5104d1..cf0a453 100644
  
  #define UUIDV4_STR_LEN 37
  #define SECOND_US 1000000L
-@@ -331,6 +332,13 @@ typedef struct session_t
+@@ -84,7 +85,7 @@
+ #define SESSION_START_TIMEOUT_SEC 30
+ #define SESSION_DELETION_TIMEOUT_SEC 3
+ #define SELECT_CANDIDATE_TIMEOUT_SEC 0.5F
+-#define SELECT_CANDIDATE_TRIES 20
++#define SELECT_CANDIDATE_TRIES 8
+ #define SELECT_CANDIDATE_CONNECTION_SEC 5
+ #define RANDOM_ALLOCATION_GUESSES_NUMBER 75
+ #define RANDOM_ALLOCATION_SOCKS_NUMBER 250
+@@ -95,6 +96,43 @@
+ #define EXTRA_CANDIDATE_ADDRESSES 3
+ #define ENABLE_IPV6 false
+ 
++static const char psn_comodo_intermediate_pem[] =
++"-----BEGIN CERTIFICATE-----\n"
++"MIIGCDCCA/CgAwIBAgIQKy5u6tl1NmwUim7bo3yMBzANBgkqhkiG9w0BAQwFADCB\n"
++"hTELMAkGA1UEBhMCR0IxGzAZBgNVBAgTEkdyZWF0ZXIgTWFuY2hlc3RlcjEQMA4G\n"
++"A1UEBxMHU2FsZm9yZDEaMBgGA1UEChMRQ09NT0RPIENBIExpbWl0ZWQxKzApBgNV\n"
++"BAMTIkNPTU9ETyBSU0EgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkwHhcNMTQwMjEy\n"
++"MDAwMDAwWhcNMjkwMjExMjM1OTU5WjCBkDELMAkGA1UEBhMCR0IxGzAZBgNVBAgT\n"
++"EkdyZWF0ZXIgTWFuY2hlc3RlcjEQMA4GA1UEBxMHU2FsZm9yZDEaMBgGA1UEChMR\n"
++"Q09NT0RPIENBIExpbWl0ZWQxNjA0BgNVBAMTLUNPTU9ETyBSU0EgRG9tYWluIFZh\n"
++"bGlkYXRpb24gU2VjdXJlIFNlcnZlciBDQTCCASIwDQYJKoZIhvcNAQEBBQADggEP\n"
++"ADCCAQoCggEBAI7CAhnhoFmk6zg1jSz9AdDTScBkxwtiBUUWOqigwAwCfx3M28Sh\n"
++"bXcDow+G+eMGnD4LgYqbSRutA776S9uMIO3Vzl5ljj4Nr0zCsLdFXlIvNN5IJGS0\n"
++"Qa4Al/e+Z96e0HqnU4A7fK31llVvl0cKfIWLIpeNs4TgllfQcBhglo/uLQeTnaG6\n"
++"ytHNe+nEKpooIZFNb5JPJaXyejXdJtxGpdCsWTWM/06RQ1A/WZMebFEh7lgUq/51\n"
++"UHg+TLAchhP6a5i84DuUHoVS3AOTJBhuyydRReZw3iVDpA3hSqXttn7IzW3uLh0n\n"
++"c13cRTCAquOyQQuvvUSH2rnlG51/ruWFgqUCAwEAAaOCAWUwggFhMB8GA1UdIwQY\n"
++"MBaAFLuvfgI9+qbxPISOre44mOzZMjLUMB0GA1UdDgQWBBSQr2o6lFoL2JDqElZz\n"
++"30O0Oija5zAOBgNVHQ8BAf8EBAMCAYYwEgYDVR0TAQH/BAgwBgEB/wIBADAdBgNV\n"
++"HSUEFjAUBggrBgEFBQcDAQYIKwYBBQUHAwIwGwYDVR0gBBQwEjAGBgRVHSAAMAgG\n"
++"BmeBDAECATBMBgNVHR8ERTBDMEGgP6A9hjtodHRwOi8vY3JsLmNvbW9kb2NhLmNv\n"
++"bS9DT01PRE9SU0FDZXJ0aWZpY2F0aW9uQXV0aG9yaXR5LmNybDBxBggrBgEFBQcB\n"
++"AQRlMGMwOwYIKwYBBQUHMAKGL2h0dHA6Ly9jcnQuY29tb2RvY2EuY29tL0NPTU9E\n"
++"T1JTQUFkZFRydXN0Q0EuY3J0MCQGCCsGAQUFBzABhhhodHRwOi8vb2NzcC5jb21v\n"
++"ZG9jYS5jb20wDQYJKoZIhvcNAQEMBQADggIBAE4rdk+SHGI2ibp3wScF9BzWRJ2p\n"
++"mj6q1WZmAT7qSeaiNbz69t2Vjpk1mA42GHWx3d1Qcnyu3HeIzg/3kCDKo2cuH1Z/\n"
++"e+FE6kKVxF0NAVBGFfKBiVlsit2M8RKhjTpCipj4SzR7JzsItG8kO3KdY3RYPBps\n"
++"P0/HEZrIqPW1N+8QRcZs2eBelSaz662jue5/DJpmNXMyYE7l3YphLG5SEXdoltMY\n"
++"dVEVABt0iN3hxzgEQyjpFv3ZBdRdRydg1vs4O2xyopT4Qhrf7W8GjEXCBgCq5Ojc\n"
++"2bXhc3js9iPc0d1sjhqPpepUfJa3w/5Vjo1JXvxku88+vZbrac2/4EjxYoIQ5QxG\n"
++"V/Iz2tDIY+3GH5QFlkoakdH368+PUq4NCNk+qKBR6cGHdNXJ93SrLlP7u3r7l+L4\n"
++"HyaPs9Kg4DdbKDsx5Q5XLVq4rXmsXiBmGqW5prU5wfWYQ//u+aen/e7KJD2AFsQX\n"
++"j4rBYKEMrltDR5FL1ZoXX/nUh8HCjLfn4g8wGTeGrODcQgPmlKidrv0PJFGUzpII\n"
++"0fxQ8ANAe4hZ7Q7drNJ3gjTcBpUC2JD5Leo31Rpg0Gcg19hCC0Wvgmje3WYkN5Ap\n"
++"lBlGGSW4gNfL1IYoakRwJiNiqZ+Gb7+6kHDSVneFeO/qJakXzlByjAA6quPbYzSf\n"
++"+AZxAeKCINT+b72x\n"
++"-----END CERTIFICATE-----\n";
++
+ static const char oauth_header_fmt[] = "Authorization: Bearer %s";
+ static const char session_id_header_fmt[] = "X-PSN-SESSION-MANAGER-SESSION-IDS: %s";
+ 
+@@ -331,6 +369,13 @@ typedef struct session_t
      bool force_port_guessing;
      int port_guessing_count;
      int port_guessing_socks;
@@ -69,7 +165,7 @@ index d5104d1..cf0a453 100644
      StunServer stun_server_list[10];
      StunServer stun_server_list_ipv6[10];
      size_t num_stun_servers;
-@@ -788,6 +796,13 @@ CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
+@@ -788,6 +833,13 @@ CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
      session->force_port_guessing = false;
      session->port_guessing_count = RANDOM_ALLOCATION_GUESSES_NUMBER;
      session->port_guessing_socks = RANDOM_ALLOCATION_SOCKS_NUMBER;
@@ -83,7 +179,7 @@ index d5104d1..cf0a453 100644
      session->num_stun_servers = 0;
      session->num_stun_servers_ipv6 = 0;
      session->gw.data = NULL;
-@@ -1522,6 +1537,22 @@ cleanup:
+@@ -1522,6 +1574,22 @@ cleanup:
      return err;
  }
  
@@ -106,7 +202,7 @@ index d5104d1..cf0a453 100644
  CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_punch_hole(Session* session, ChiakiHolepunchPortType port_type)
  {
      ChiakiErrorCode err;
-@@ -1631,7 +1662,64 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_punch_hole(Session* sessi
+@@ -1631,7 +1699,64 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_punch_hole(Session* sessi
          print_candidate(session->log, &console_req->candidates[i]);
      }
      Candidate selected_candidate;
@@ -172,7 +268,20 @@ index d5104d1..cf0a453 100644
      if (err != CHIAKI_ERR_SUCCESS)
      {
          CHIAKI_LOGE(
-@@ -1906,6 +1994,10 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
+@@ -1738,12 +1863,6 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_punch_hole(Session* sessi
+         goto cleanup_msg;
+     }
+     chiaki_mutex_unlock(&session->stop_mutex);
+-    ChiakiErrorCode pserr = receive_request_send_response_ps(session, &sock, &selected_candidate, WAIT_RESPONSE_TIMEOUT_SEC);
+-    if(!(pserr == CHIAKI_ERR_SUCCESS || pserr == CHIAKI_ERR_TIMEOUT))
+-    {
+-        CHIAKI_LOGE(session->log, "Sending extra request to ps failed");
+-        err = pserr;
+-    }
+     log_session_state(session);
+ 
+ cleanup_msg:
+@@ -1906,6 +2025,10 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
      {
          free(session->stun_server_list_ipv6[i].host);
      }
@@ -183,7 +292,16 @@ index d5104d1..cf0a453 100644
      chiaki_stop_pipe_fini(&session->select_pipe);
      chiaki_stop_pipe_fini(&session->notif_pipe);
      chiaki_mutex_fini(&session->notif_mutex);
-@@ -2647,6 +2739,116 @@ CHIAKI_EXPORT ChiakiErrorCode holepunch_session_create_offer(Session *session)
+@@ -2233,6 +2356,8 @@ static void* websocket_thread_func(void *user) {
+ #endif
+     if(!aia_blob_supported)
+         CHIAKI_LOGW(session->log, "websocket_thread_func: custom chain repair unavailable for this TLS backend");
++    else if(chiaki_aia_blob_len() == 0)
++        chiaki_aia_blob_add_pem(psn_comodo_intermediate_pem, sizeof(psn_comodo_intermediate_pem) - 1);
+ 
+ ws_connect_attempt:
+     if(chiaki_aia_should_stop(&recovery_control)) {
+@@ -2647,6 +2772,116 @@ CHIAKI_EXPORT ChiakiErrorCode holepunch_session_create_offer(Session *session)
          free(session->local_candidates);
          session->local_candidates = NULL;
      }
@@ -300,6 +418,49 @@ index d5104d1..cf0a453 100644
      // Create socket with available local port for connection
      session->ipv4_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
      if (CHIAKI_SOCKET_IS_INVALID(session->ipv4_sock))
+@@ -4808,7 +5043,7 @@ static ChiakiErrorCode check_candidates(
+         }
+     }
+ 
+-    err = receive_request_send_response_ps(session, out, selected_candidate, WAIT_RESPONSE_TIMEOUT_SEC);
++    err = receive_request_send_response_ps(session, out, selected_candidate, responded ? 150 : (WAIT_RESPONSE_TIMEOUT_SEC * 1000));
+     if(err == CHIAKI_ERR_TIMEOUT)
+     {
+         if(!responded)
+@@ -5042,7 +5277,7 @@ static ChiakiErrorCode send_responseto_ps(Session *session, uint8_t *req, chiaki
+  * @param[in] timeout Amount of time to wait for next request
+  * @return CHIAKI_ERR_SUCCESS on success or an error code on failure
+  */
+-static ChiakiErrorCode receive_request_send_response_ps(Session *session, chiaki_socket_t *sock, Candidate *candidate, size_t timeout)
++static ChiakiErrorCode receive_request_send_response_ps(Session *session, chiaki_socket_t *sock, Candidate *candidate, size_t timeout_ms)
+ {
+     CHIAKI_SSIZET_TYPE len = 0;
+     uint8_t req[88] = {0};
+@@ -5051,7 +5286,7 @@ static ChiakiErrorCode receive_request_send_response_ps(Session *session, chiaki
+     // Wait for followup request from responsive candidate
+     while (true)
+     {
+-        err = chiaki_stop_pipe_select_single(&session->select_pipe, *sock, false, timeout * 1000);
++        err = chiaki_stop_pipe_select_single(&session->select_pipe, *sock, false, timeout_ms);
+         if(err == CHIAKI_ERR_TIMEOUT && received)
+             return CHIAKI_ERR_SUCCESS;
+         if(err != CHIAKI_ERR_SUCCESS)
+diff --git a/lib/src/remote/stun.h b/lib/src/remote/stun.h
+index a150b74..1c31994 100644
+--- a/lib/src/remote/stun.h
++++ b/lib/src/remote/stun.h
+@@ -37,9 +37,10 @@ typedef struct stun_server_t {
+ } StunServer;
+ 
+ StunServer STUN_SERVERS[] = {
+-    {"stun.moonlight-stream.org", 3478},
++    {"stun.cloudflare.com", 3478},
+     {"stun.l.google.com", 19302},
+     {"stun.l.google.com", 19305},
++    {"stun.moonlight-stream.org", 3478},
+     {"stun1.l.google.com", 19302},
+     {"stun1.l.google.com", 19305},
+     {"stun2.l.google.com", 19302},
 diff --git a/lib/src/remote/turn_proxy.c b/lib/src/remote/turn_proxy.c
 new file mode 100644
 index 0000000..245b517
@@ -1052,3 +1213,106 @@ index 0000000..ab041a6
 +#endif
 +
 +#endif // CHIAKI_TURN_PROXY_H
+diff --git a/lib/src/senkusha.c b/lib/src/senkusha.c
+index 05b4517..a67b2a0 100644
+--- a/lib/src/senkusha.c
++++ b/lib/src/senkusha.c
+@@ -31,7 +31,7 @@
+ #define EXPECT_TIMEOUT_MS 5000
+ #define CONNECT_TIMEOUT_MS 30000
+ 
+-#define SENKUSHA_PING_COUNT_DEFAULT 10
++#define SENKUSHA_PING_COUNT_DEFAULT 5
+ #define EXPECT_PONG_TIMEOUT_MS 1000
+ 
+ // Assuming IPv4, sizeof(ip header) + sizeof(udp header)
+@@ -256,20 +256,20 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_senkusha_run(ChiakiSenkusha *senkusha, uint
+ 		goto disconnect;
+ 	}
+ 
+-	uint64_t mtu_timeout_ms = (*rtt_us * 5) / 1000;
+-	if(mtu_timeout_ms < 5)
+-		mtu_timeout_ms = 5;
+-	if(mtu_timeout_ms > 500)
+-		mtu_timeout_ms = 500;
++	uint64_t mtu_timeout_ms = (*rtt_us * 3) / 1000;
++	if(mtu_timeout_ms < 100)
++		mtu_timeout_ms = 100;
++	if(mtu_timeout_ms > 300)
++		mtu_timeout_ms = 300;
+ 
+-	err = senkusha_run_mtu_in_test(senkusha, 576, 1454, 3, mtu_timeout_ms, mtu_in);
++	err = senkusha_run_mtu_in_test(senkusha, 576, 1454, 2, mtu_timeout_ms, mtu_in);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 	{
+ 		CHIAKI_LOGE(senkusha->log, "Senkusha MTU in test failed");
+ 		goto disconnect;
+ 	}
+ 
+-	err = senkusha_run_mtu_out_test(senkusha, *mtu_in, 576, 1454, 3, mtu_timeout_ms, mtu_out);
++	err = senkusha_run_mtu_out_test(senkusha, *mtu_in, 576, 1454, 2, mtu_timeout_ms, mtu_out);
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 	{
+ 		CHIAKI_LOGE(senkusha->log, "Senkusha MTU out test failed");
+@@ -395,7 +395,7 @@ static ChiakiErrorCode senkusha_run_mtu_in_test(ChiakiSenkusha *senkusha, uint32
+ 
+ 	uint32_t cur = max;
+ 	uint32_t request_id = 0;
+-	while((max - min) > 1)
++	while((max - min) > 32)
+ 	{
+ 		bool success = false;
+ 		for(uint32_t attempt=0; attempt<retries; attempt++)
+@@ -513,7 +513,7 @@ static ChiakiErrorCode senkusha_run_mtu_out_test(ChiakiSenkusha *senkusha, uint3
+ 	err = CHIAKI_ERR_SUCCESS;
+ 
+ 	uint32_t cur = mtu_in;
+-	while((max - min) > 1)
++	while((max - min) > 32)
+ 	{
+ 		bool success = false;
+ 		for(uint32_t attempt=0; attempt<retries; attempt++)
+diff --git a/lib/src/session.c b/lib/src/session.c
+index 41c6bbf..c04953f 100644
+--- a/lib/src/session.c
++++ b/lib/src/session.c
+@@ -200,6 +200,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_init(ChiakiSession *session, Chiaki
+ 	session->should_stop = false;
+ 	session->ctrl_session_id_received = false;
+ 	session->ctrl_login_pin_requested = false;
++	session->ctrl_login_succeeded = false;
+ 	session->login_pin_entered = false;
+ 	session->psn_regist_succeeded = false;
+ 	session->stream_connection_switch_received = false;
+@@ -401,6 +402,13 @@ static bool session_check_state_pred_ctrl_start(void *user)
+ 		   || session->ctrl_login_pin_requested;
+ }
+ 
++static bool session_check_state_pred_ctrl_login_or_start(void *user)
++{
++	ChiakiSession *session = user;
++	return session_check_state_pred_ctrl_start(user)
++		   || (session->rudp && session->ctrl_login_succeeded);
++}
++
+ static bool session_check_state_pred_pin(void *user)
+ {
+ 	ChiakiSession *session = user;
+@@ -523,7 +531,7 @@ static void *session_thread_func(void *arg)
+ 	if(err != CHIAKI_ERR_SUCCESS)
+ 		QUIT(quit);
+ 
+-	err = chiaki_cond_timedwait_pred(&session->state_cond, &session->state_mutex, SESSION_EXPECT_CTRL_START_MS, session_check_state_pred_ctrl_start, session);
++	err = chiaki_cond_timedwait_pred(&session->state_cond, &session->state_mutex, SESSION_EXPECT_CTRL_START_MS, session_check_state_pred_ctrl_login_or_start, session);
+ 	CHECK_STOP(quit_ctrl);
+ 
+ 	if(session->ctrl_failed)
+@@ -561,7 +569,7 @@ static void *session_thread_func(void *arg)
+ 		session->login_pin = NULL;
+ 		session->login_pin_size = 0;
+ 		// wait for session id or new login pin request
+-		err = chiaki_cond_timedwait_pred(&session->state_cond, &session->state_mutex, SESSION_EXPECT_CTRL_START_MS, session_check_state_pred_ctrl_start, session);
++		err = chiaki_cond_timedwait_pred(&session->state_cond, &session->state_mutex, SESSION_EXPECT_CTRL_START_MS, session_check_state_pred_ctrl_login_or_start, session);
+ 		CHECK_STOP(quit_ctrl);
+ 	}
+ 
