@@ -6,6 +6,8 @@ options:
   xcodeVersion: "16.0"
 
 packages:
+  CChiaki:
+    path: Packages/CChiaki
   WebRTC:
     url: https://github.com/stasel/WebRTC.git
     branch: latest
@@ -23,14 +25,6 @@ settings:
     SWIFT_VERSION: "5.0"
     ENABLE_PREVIEWS: NO
     ENABLE_DEBUG_DYLIB: NO
-    SWIFT_INCLUDE_PATHS:
-      - "$(inherited)"
-      - "$(PROJECT_DIR)/Sources/CChiaki"
-    HEADER_SEARCH_PATHS:
-      - "$(inherited)"
-      - "$(PROJECT_DIR)/Sources/CChiaki/include"
-      - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/lib/include"
-      - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/third-party/nanopb"
     OTHER_LDFLAGS:
       - "$(inherited)"
       - "-lz"
@@ -64,7 +58,6 @@ targetTemplates:
       - path: Sources/Playbits
         excludes:
           - "Resources/**"
-      - path: Sources/CChiaki/cchiaki_bridge.c
       - path: Sources/Playbits/Resources/backdrop.jpg
         buildPhase: resources
       - path: Sources/Playbits/Resources/playbit_logo.png
@@ -72,6 +65,7 @@ targetTemplates:
       - path: Sources/Playbits/Resources/Assets.xcassets
         buildPhase: resources
     dependencies:
+      - package: CChiaki
       - package: WebRTC
 
 targets:
@@ -92,30 +86,8 @@ targets:
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/../Frameworks"
-        HEADER_SEARCH_PATHS:
-          - "$(inherited)"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build/lib/include"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build/lib/protobuf"
-          - "/opt/homebrew/opt/openssl@3/include"
-          - "/opt/homebrew/include"
-        LIBRARY_SEARCH_PATHS:
-          - "$(inherited)"
-          - "/opt/homebrew/opt/openssl@3/lib"
-          - "/opt/homebrew/lib"
         OTHER_LDFLAGS:
           - "$(inherited)"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build/lib/libchiaki.a"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build/third-party/curl/lib/libcurl.a"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build/third-party/libjerasure.a"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build/third-party/libgf_complete.a"
-          - "-lssl"
-          - "-lcrypto"
-          - "-lopus"
-          - "-ljson-c"
-          - "-lminiupnpc"
-          - "-levent"
-          - "-levent_pthreads"
-          - "-lnghttp2"
           - "-framework"
           - "CoreServices"
           - "-framework"
@@ -123,38 +95,6 @@ targets:
       configs:
         Release:
           ENABLE_HARDENED_RUNTIME: YES
-    postBuildScripts:
-      - name: Bundle Homebrew Dylibs
-        basedOnDependencyAnalysis: false
-        script: |
-          set -euo pipefail
-          APP_BIN="${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}"
-          FW_DIR="${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}"
-          mkdir -p "$FW_DIR"
-
-          bundle_dylibs() {
-              local target="$1"
-              local deps dep name dest
-              deps="$(otool -L "$target" | tail -n +2 | awk '{print $1}' | grep '^/opt/homebrew/' || true)"
-              for dep in $deps; do
-                  name="$(basename "$dep")"
-                  dest="$FW_DIR/$name"
-                  install_name_tool -change "$dep" "@rpath/$name" "$target"
-                  if [[ ! -f "$dest" ]]; then
-                      cp -L "$dep" "$dest"
-                      chmod 755 "$dest"
-                      install_name_tool -id "@rpath/$name" "$dest"
-                      bundle_dylibs "$dest"
-                  fi
-              done
-          }
-
-          bundle_dylibs "$APP_BIN"
-          SIGN_ID="${EXPANDED_CODE_SIGN_IDENTITY:-}"
-          if [[ -z "$SIGN_ID" ]]; then
-              SIGN_ID="-"
-          fi
-          codesign --force --deep --sign "$SIGN_ID" "${TARGET_BUILD_DIR}/${WRAPPER_NAME}"
 
   Playbits-iOS:
     templates:
@@ -174,24 +114,8 @@ targets:
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"
-        HEADER_SEARCH_PATHS:
-          - "$(inherited)"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build-ios/lib/include"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build-ios/lib/protobuf"
-          - "$(PROJECT_DIR)/ThirdParty/ios-deps/install/include"
         OTHER_LDFLAGS:
           - "$(inherited)"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build-ios/lib/libchiaki.a"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build-ios/third-party/curl/lib/libcurl.a"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build-ios/third-party/libjerasure.a"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build-ios/third-party/libgf_complete.a"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build-ios/_deps/json-c-build/libjson-c.a"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build-ios/_deps/miniupnpc-build/libminiupnpc.a"
-          - "$(PROJECT_DIR)/ThirdParty/ios-deps/install/lib/libssl.a"
-          - "$(PROJECT_DIR)/ThirdParty/ios-deps/install/lib/libcrypto.a"
-          - "$(PROJECT_DIR)/ThirdParty/ios-deps/install/lib/libopus.a"
-          - "$(PROJECT_DIR)/ThirdParty/ios-deps/install/lib/libevent.a"
-          - "$(PROJECT_DIR)/ThirdParty/ios-deps/install/lib/libevent_pthreads.a"
           - "-framework"
           - "AVFoundation"
           - "-framework"

@@ -26,8 +26,8 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
-      - name: Install dependencies and build libchiaki
-        run: ./scripts/setup-deps.sh
+      - name: Install XcodeGen
+        run: brew install xcodegen
 
       - name: Import Developer ID certificate
         id: signing
@@ -76,12 +76,6 @@ jobs:
           make mac-release
 
           SIGN_ARGS=(--force --options runtime --timestamp --sign "$CODESIGN_IDENTITY")
-
-          # Sign bundled Homebrew dylibs
-          for dylib in Playbits.app/Contents/Frameworks/*.dylib; do
-            [[ -e "$dylib" ]] || continue
-            codesign "${SIGN_ARGS[@]}" "$dylib"
-          done
 
           # Sign WebRTC.framework
           codesign "${SIGN_ARGS[@]}" Playbits.app/Contents/Frameworks/WebRTC.framework

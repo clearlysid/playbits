@@ -31,12 +31,11 @@ Helps bring some of the social aspect back to gaming which I love.
 
 ## Development Guide
 
-Requires **macOS 15+**, **Xcode 16+**, and **Homebrew**.
+Requires **macOS 15+**, **Xcode 16+**, and **XcodeGen** (`brew install xcodegen`). `CChiaki`, `WebRTC`, and `Sparkle` are fetched automatically via SwiftPM.
 
 ### macOS
 
 ```bash
-./scripts/setup-deps.sh
 make open
 ```
 
@@ -50,7 +49,6 @@ open Playbits.xcodeproj
 ### iPadOS
 
 ```bash
-./scripts/setup-deps.sh --ios
 make ipad PLAYBITS_DEV_TEAM="YOUR_TEAM_ID"
 ```
 
@@ -61,6 +59,8 @@ make ipad-install DEVICE="<DEVICE_UDID>" PLAYBITS_DEV_TEAM="YOUR_TEAM_ID"
 ```
 
 Tip: save `PLAYBITS_DEV_TEAM` and `DEVICE` in a gitignored `local.mk` file so you can just run `make ipad-install`.
+
+> Maintainers rebuilding `CChiaki.xcframework` from source can run `./scripts/build-chiaki-xcframework.sh --rebuild`.
 
 ## License
 
