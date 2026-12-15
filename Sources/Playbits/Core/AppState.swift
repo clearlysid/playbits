@@ -19,8 +19,11 @@ final class AppState: ObservableObject {
     @Published var showAddConsoleSheet = false
     @Published var showPairPlayStationSheet = false
     @Published var showPSNLoginSheet = false
+    @Published var showGFNLoginSheet = false
+    @Published var showGFNGamePicker = false
     @Published var isPSNSignedIn = false
     @Published var isXboxSignedIn = false
+    @Published var isGFNSignedIn = false
 
     let controllerManager = ControllerManager()
     let keyboardMouseManager = KeyboardMouseInputManager()
@@ -28,7 +31,8 @@ final class AppState: ObservableObject {
     // Extensible registry of console streaming backends (100% standalone, no local server)
     private let xboxSource = XboxStreamSource()
     private let playStationSource = PlayStationStreamSource()
-    private var sources: [StreamSource] { [xboxSource, playStationSource] }
+    private let gfnSource = GFNStreamSource()
+    private var sources: [StreamSource] { [xboxSource, playStationSource, gfnSource] }
     private var activeSession: StreamSession?
     private weak var activeRenderer: MetalVideoRenderer?
     private var backgroundRefreshTask: Task<Void, Never>?
@@ -36,6 +40,7 @@ final class AppState: ObservableObject {
     init() {
         isPSNSignedIn = playStationSource.psnAuth.isSignedIn
         isXboxSignedIn = xboxSource.auth.isSignedIn
+        isGFNSignedIn = gfnSource.auth.isSignedIn
         controllerManager.keyboardMouse = keyboardMouseManager
         keyboardMouseManager.onEscapePressed = { [weak self] in
             Task { @MainActor in
@@ -112,11 +117,26 @@ final class AppState: ObservableObject {
     }
 
     func connect(to console: StreamConsole) {
+        if console.platform == .geforceNow {
+            showGFNGamePicker = true
+            return
+        }
+
         guard let source = sources.first(where: { $0.platform == console.platform }) else {
             errorMessage = "No backend registered for \(console.platform.displayName)"
             return
         }
 
+        let session = source.createSession(for: console)
+        startSession(session, for: console)
+    }
+
+    func launchGFNGame(_ game: GFNGame) {
+        let session = gfnSource.createSession(forGame: game)
+        startSession(session, for: session.console)
+    }
+
+    private func startSession(_ session: StreamSession, for console: StreamConsole) {
         disconnect()
         let initialStep = "Starting \(console.name)…"
         withAnimation(.spring(response: 0.52, dampingFraction: 0.86)) {
@@ -127,8 +147,6 @@ final class AppState: ObservableObject {
         }
         streamStats = StreamStats()
         showStreamHUD = false
-
-        let session = source.createSession(for: console)
         session.onStateChange = { [weak self] state in
             Task { @MainActor in
                 guard let self, self.activeSession === session else { return }
@@ -200,6 +218,22 @@ final class AppState: ObservableObject {
     func signOutXbox() async {
         xboxSource.auth.signOut()
         isXboxSignedIn = false
+        await refreshConsoles()
+    }
+
+    func startGFNDeviceAuth() async throws -> GFNDeviceLoginChallenge {
+        try await gfnSource.auth.requestDeviceAuthorization()
+    }
+
+    func pollGFNDeviceAuth(_ challenge: GFNDeviceLoginChallenge) async throws {
+        _ = try await gfnSource.auth.pollForDeviceToken(challenge: challenge)
+        isGFNSignedIn = true
+        await refreshConsoles()
+    }
+
+    func signOutGFN() async {
+        gfnSource.auth.signOut()
+        isGFNSignedIn = false
         await refreshConsoles()
     }
 

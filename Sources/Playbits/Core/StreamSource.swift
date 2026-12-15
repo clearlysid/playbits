@@ -5,6 +5,7 @@ import SwiftUI
 public enum ConsolePlatform: String, CaseIterable, Identifiable, Codable, Sendable {
     case xbox
     case playstation
+    case geforceNow
     case pc
 
     public var id: String { rawValue }
@@ -13,6 +14,7 @@ public enum ConsolePlatform: String, CaseIterable, Identifiable, Codable, Sendab
         switch self {
         case .xbox: return "Xbox"
         case .playstation: return "PlayStation"
+        case .geforceNow: return "GeForce NOW"
         case .pc: return "PC / Moonlight"
         }
     }
@@ -21,6 +23,7 @@ public enum ConsolePlatform: String, CaseIterable, Identifiable, Codable, Sendab
         switch self {
         case .xbox: return "xbox.logo"
         case .playstation: return "playstation.logo"
+        case .geforceNow: return "bolt.fill"
         case .pc: return "desktopcomputer"
         }
     }
@@ -29,6 +32,7 @@ public enum ConsolePlatform: String, CaseIterable, Identifiable, Codable, Sendab
         switch self {
         case .xbox: return Color(red: 0.06, green: 0.49, blue: 0.06)
         case .playstation: return Color(red: 0.0, green: 0.27, blue: 0.67)
+        case .geforceNow: return Color(red: 0.46, green: 0.72, blue: 0.0)
         case .pc: return Color(red: 0.35, green: 0.34, blue: 0.84)
         }
     }

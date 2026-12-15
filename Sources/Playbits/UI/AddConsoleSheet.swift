@@ -63,6 +63,8 @@ struct AddConsoleSheet: View {
                     playStationSection
                 case .xbox:
                     xboxSection
+                case .geforceNow:
+                    geforceNowSection
                 case .pc:
                     pcSection
                 }
@@ -70,9 +72,64 @@ struct AddConsoleSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .padding(24)
-        .frame(width: 480, height: 410)
+        .frame(width: 540, height: 410)
         .onDisappear {
             xboxAuthTask?.cancel()
+        }
+    }
+
+    private var geforceNowSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Stream your PC game library from NVIDIA GeForce NOW over WebRTC with MetalFX & 2x Frame Generation.")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+
+            Button {
+                dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    if appState.isGFNSignedIn {
+                        appState.showGFNGamePicker = true
+                    } else {
+                        appState.showGFNLoginSheet = true
+                    }
+                }
+            } label: {
+                HStack {
+                    Image(systemName: "bolt.fill")
+                        .foregroundStyle(ConsolePlatform.geforceNow.accentColor)
+                        .frame(width: 22)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(appState.isGFNSignedIn ? "GeForce NOW Connected — Browse Games" : "Sign in with NVIDIA GeForce NOW")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("Device-code OAuth sign-in, library browse, and WebRTC streaming")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .foregroundStyle(.secondary)
+                }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 10).fill(.white.opacity(0.07)))
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 0)
+
+            HStack {
+                if appState.isGFNSignedIn {
+                    Button("Manage Account") {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            appState.showGFNLoginSheet = true
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
+                Spacer()
+                Button("Done") { dismiss() }
+                    .buttonStyle(.bordered)
+            }
         }
     }
 

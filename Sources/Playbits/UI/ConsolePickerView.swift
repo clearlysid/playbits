@@ -112,6 +112,12 @@ struct ConsolePickerView: View {
         .sheet(isPresented: $appState.showPSNLoginSheet) {
             PSNLoginSheet(appState: appState)
         }
+        .sheet(isPresented: $appState.showGFNLoginSheet) {
+            GFNLoginSheet(appState: appState)
+        }
+        .sheet(isPresented: $appState.showGFNGamePicker) {
+            GFNGamePickerSheet(appState: appState)
+        }
     }
 
     private var headerBar: some View {
