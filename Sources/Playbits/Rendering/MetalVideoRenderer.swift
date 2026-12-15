@@ -6,6 +6,7 @@ import MetalKit
 
 public struct MetalFilterSettings: Equatable, Sendable {
     public var useMetalFX: Bool = true
+    public var fillScreen: Bool = false
     public var sharpening: Float = 0.45   // 0.0 ... 1.0 (AMD FidelityFX CAS)
     public var deband: Bool = true
     public var vibrance: Float = 0.12     // -0.5 ... 1.0
@@ -128,7 +129,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     private func ensureTexturesAndScaler(srcW: Int, srcH: Int, dstW: Int, dstH: Int) {
         guard srcW > 0, srcH > 0, dstW > 0, dstH > 0 else { return }
 
-        if srcW != srcWidth || srcH != srcHeight || rgbaSourceTex == nil {
+        let srcChanged = srcW != srcWidth || srcH != srcHeight || rgbaSourceTex == nil
+        if srcChanged {
             srcWidth = srcW
             srcHeight = srcH
 
@@ -148,7 +150,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         let dstAspect = Float(dstW) / Float(dstH)
         let targetW: Int
         let targetH: Int
-        if dstAspect > srcAspect {
+        let fitByHeight = settings.fillScreen ? (dstAspect < srcAspect) : (dstAspect > srcAspect)
+        if fitByHeight {
             targetH = max(srcH, dstH)
             targetW = max(srcW, Int(round(Float(targetH) * srcAspect)))
         } else {
@@ -156,7 +159,8 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             targetH = max(srcH, Int(round(Float(targetW) / srcAspect)))
         }
 
-        if targetW != scaledWidth || targetH != scaledHeight || upscaledTex == nil {
+        let dstChanged = targetW != scaledWidth || targetH != scaledHeight || upscaledTex == nil
+        if dstChanged {
             scaledWidth = targetW
             scaledHeight = targetH
 
@@ -169,7 +173,9 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
             outDesc.usage = [.renderTarget, .shaderRead, .shaderWrite]
             outDesc.storageMode = .private
             upscaledTex = device.makeTexture(descriptor: outDesc)
+        }
 
+        if srcChanged || dstChanged || spatialScaler == nil {
             if MTLFXSpatialScalerDescriptor.supportsDevice(device) {
                 let fxDesc = MTLFXSpatialScalerDescriptor()
                 fxDesc.inputWidth = srcW
@@ -271,18 +277,27 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         // Pass 2 (Optional): Apple MetalFX Spatial Upscaling to native Retina resolution
         var presentSourceTex: MTLTexture = rgbaSourceTex
         if settings.useMetalFX, let scaler = spatialScaler, let upscaledTex, scaledWidth >= srcW, scaledHeight >= srcH {
+            scaler.inputContentWidth = srcW
+            scaler.inputContentHeight = srcH
             scaler.colorTexture = rgbaSourceTex
             scaler.outputTexture = upscaledTex
             scaler.encode(commandBuffer: cmdBuf)
             presentSourceTex = upscaledTex
         }
 
-        // Pass 3: Aspect-fitted present + AMD FidelityFX CAS + Vibrance/Contrast/Brightness -> MTKView Drawable
+        // Pass 3: Aspect-fitted (or aspect-filled) present + AMD FidelityFX CAS + Vibrance/Contrast/Brightness -> MTKView Drawable
         let srcAspect = Float(srcW) / Float(srcH)
         let dstAspect = Float(dstW) / Float(dstH)
-        let scale: SIMD2<Float> = dstAspect > srcAspect
-            ? SIMD2<Float>(srcAspect / dstAspect, 1.0)
-            : SIMD2<Float>(1.0, dstAspect / srcAspect)
+        let scale: SIMD2<Float>
+        if settings.fillScreen {
+            scale = dstAspect > srcAspect
+                ? SIMD2<Float>(1.0, dstAspect / srcAspect)
+                : SIMD2<Float>(srcAspect / dstAspect, 1.0)
+        } else {
+            scale = dstAspect > srcAspect
+                ? SIMD2<Float>(srcAspect / dstAspect, 1.0)
+                : SIMD2<Float>(1.0, dstAspect / srcAspect)
+        }
 
         if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: viewPassDesc) {
             enc.setViewport(MTLViewport(

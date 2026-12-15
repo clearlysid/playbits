@@ -15,6 +15,7 @@ final class AppState: ObservableObject {
     @Published var streamStats = StreamStats()
     @Published var filterSettings = MetalFilterSettings()
     @Published var showStreamHUD = false
+    @Published var showDebugOverlay = true
     @Published var showAddConsoleSheet = false
     @Published var showPairPlayStationSheet = false
     @Published var showPSNLoginSheet = false

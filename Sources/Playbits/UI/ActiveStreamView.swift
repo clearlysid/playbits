@@ -66,7 +66,7 @@ struct ActiveStreamView: View {
             if appState.hasEnteredStream {
                 VStack {
                     HStack {
-                        if appState.connectionState == .connected {
+                        if appState.connectionState == .connected && appState.showDebugOverlay {
                             statsPill
                         }
                         Spacer()
@@ -154,6 +154,8 @@ struct ActiveStreamView: View {
             }
 
             Toggle("MetalFX Spatial Upscaling", isOn: $appState.filterSettings.useMetalFX)
+            Toggle("Fill Screen (No Black Bars)", isOn: $appState.filterSettings.fillScreen)
+            Toggle("Show Debug Overlay", isOn: $appState.showDebugOverlay)
             Toggle("H.264 Debanding", isOn: $appState.filterSettings.deband)
 
             sliderRow(
