@@ -90,16 +90,25 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     }
 
     private func buildPipelines() {
+        let library: MTLLibrary? =
+            (try? device.makeDefaultLibrary(bundle: PlaybitsResources.bundle))
+            ?? device.makeDefaultLibrary()
+            ?? {
+                guard
+                    let url = PlaybitsResources.bundle.url(forResource: "MetalVideoShaders", withExtension: "metal"),
+                    let source = try? String(contentsOf: url, encoding: .utf8)
+                else { return nil }
+                return try? device.makeLibrary(source: source, options: nil)
+            }()
+
         guard
-            let url = PlaybitsResources.bundle.url(forResource: "MetalVideoShaders", withExtension: "metal"),
-            let source = try? String(contentsOf: url, encoding: .utf8),
-            let library = try? device.makeLibrary(source: source, options: nil),
+            let library,
             let vertexFn = library.makeFunction(name: "fullscreenVertex"),
             let nv12Fn = library.makeFunction(name: "nv12ToRGBAFragment"),
             let bgraFn = library.makeFunction(name: "bgraToRGBAFragment"),
             let postFn = library.makeFunction(name: "postProcessFragment")
         else {
-            print("[MetalVideoRenderer] Failed to compile MetalVideoShaders.metal")
+            print("[MetalVideoRenderer] Failed to load Metal shader library")
             return
         }
 

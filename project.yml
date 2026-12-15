@@ -15,6 +15,9 @@ packages:
 
 settings:
   base:
+    PRODUCT_NAME: Playbits
+    PRODUCT_BUNDLE_IDENTIFIER: play.bits.dev
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     MARKETING_VERSION: "1.0"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "5.0"
@@ -23,16 +26,43 @@ settings:
     SWIFT_INCLUDE_PATHS:
       - "$(inherited)"
       - "$(PROJECT_DIR)/Sources/CChiaki"
+    HEADER_SEARCH_PATHS:
+      - "$(inherited)"
+      - "$(PROJECT_DIR)/Sources/CChiaki/include"
+      - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/lib/include"
+      - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/third-party/nanopb"
+    OTHER_LDFLAGS:
+      - "$(inherited)"
+      - "-lz"
+      - "-framework"
+      - "Metal"
+      - "-framework"
+      - "MetalKit"
+      - "-framework"
+      - "MetalFX"
+      - "-framework"
+      - "VideoToolbox"
+      - "-framework"
+      - "CoreMedia"
+      - "-framework"
+      - "CoreVideo"
+      - "-framework"
+      - "GameController"
+      - "-framework"
+      - "CoreHaptics"
+      - "-framework"
+      - "WebKit"
+      - "-framework"
+      - "Security"
+      - "-framework"
+      - "SystemConfiguration"
 
-targets:
-  Playbits:
+targetTemplates:
+  PlaybitsBase:
     type: application
-    platform: macOS
-    deploymentTarget: "15.0"
     sources:
       - path: Sources/Playbits
         excludes:
-          - "Rendering/MetalVideoShaders.metal"
           - "Resources/**"
       - path: Sources/CChiaki/cchiaki_bridge.c
       - path: Sources/Playbits/Resources/backdrop.jpg
@@ -43,13 +73,18 @@ targets:
         buildPhase: resources
     dependencies:
       - package: WebRTC
+
+targets:
+  Playbits:
+    templates:
+      - PlaybitsBase
+    platform: macOS
+    deploymentTarget: "15.0"
+    dependencies:
       - package: Sparkle
     settings:
       base:
-        PRODUCT_NAME: Playbits
-        PRODUCT_BUNDLE_IDENTIFIER: play.bits.dev
         INFOPLIST_FILE: macOS/Info.plist
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SPARKLE_PUBLIC_ED_KEY: "${SPARKLE_PUBLIC_ED_KEY}"
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "-"
@@ -59,11 +94,8 @@ targets:
           - "@executable_path/../Frameworks"
         HEADER_SEARCH_PATHS:
           - "$(inherited)"
-          - "$(PROJECT_DIR)/Sources/CChiaki/include"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/lib/include"
           - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build/lib/include"
           - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build/lib/protobuf"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/third-party/nanopb"
           - "/opt/homebrew/opt/openssl@3/include"
           - "/opt/homebrew/include"
         LIBRARY_SEARCH_PATHS:
@@ -84,39 +116,18 @@ targets:
           - "-levent"
           - "-levent_pthreads"
           - "-lnghttp2"
-          - "-lz"
           - "-framework"
           - "CoreServices"
           - "-framework"
-          - "SystemConfiguration"
-          - "-framework"
-          - "Security"
-          - "-framework"
-          - "Metal"
-          - "-framework"
-          - "MetalKit"
-          - "-framework"
-          - "MetalFX"
-          - "-framework"
-          - "VideoToolbox"
-          - "-framework"
           - "AVFAudio"
-          - "-framework"
-          - "CoreMedia"
-          - "-framework"
-          - "CoreVideo"
-          - "-framework"
-          - "GameController"
-          - "-framework"
-          - "CoreHaptics"
-          - "-framework"
-          - "WebKit"
+      configs:
+        Release:
+          ENABLE_HARDENED_RUNTIME: YES
     postBuildScripts:
-      - name: Copy Shaders & Bundle Homebrew Dylibs
+      - name: Bundle Homebrew Dylibs
         basedOnDependencyAnalysis: false
         script: |
           set -euo pipefail
-          cp "${PROJECT_DIR}/Sources/Playbits/Rendering/MetalVideoShaders.metal" "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/MetalVideoShaders.metal"
           APP_BIN="${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}"
           FW_DIR="${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}"
           mkdir -p "$FW_DIR"
@@ -146,31 +157,16 @@ targets:
           codesign --force --deep --sign "$SIGN_ID" "${TARGET_BUILD_DIR}/${WRAPPER_NAME}"
 
   Playbits-iOS:
-    type: application
+    templates:
+      - PlaybitsBase
     platform: iOS
     deploymentTarget: "18.0"
     sources:
-      - path: Sources/Playbits
-        excludes:
-          - "Rendering/MetalVideoShaders.metal"
-          - "Resources/**"
-      - path: Sources/CChiaki/cchiaki_bridge.c
-      - path: Sources/Playbits/Resources/backdrop.jpg
-        buildPhase: resources
-      - path: Sources/Playbits/Resources/playbit_logo.png
-        buildPhase: resources
-      - path: Sources/Playbits/Resources/Assets.xcassets
-        buildPhase: resources
       - path: iOS/PrivacyInfo.xcprivacy
         buildPhase: resources
-    dependencies:
-      - package: WebRTC
     settings:
       base:
-        PRODUCT_NAME: Playbits
-        PRODUCT_BUNDLE_IDENTIFIER: play.bits.dev
         INFOPLIST_FILE: iOS/Info.plist
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: "${PLAYBITS_DEV_TEAM}"
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -180,11 +176,8 @@ targets:
           - "@executable_path/Frameworks"
         HEADER_SEARCH_PATHS:
           - "$(inherited)"
-          - "$(PROJECT_DIR)/Sources/CChiaki/include"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/lib/include"
           - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build-ios/lib/include"
           - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/build-ios/lib/protobuf"
-          - "$(PROJECT_DIR)/ThirdParty/chiaki-ng/third-party/nanopb"
           - "$(PROJECT_DIR)/ThirdParty/ios-deps/install/include"
         OTHER_LDFLAGS:
           - "$(inherited)"
@@ -199,38 +192,14 @@ targets:
           - "$(PROJECT_DIR)/ThirdParty/ios-deps/install/lib/libopus.a"
           - "$(PROJECT_DIR)/ThirdParty/ios-deps/install/lib/libevent.a"
           - "$(PROJECT_DIR)/ThirdParty/ios-deps/install/lib/libevent_pthreads.a"
-          - "-lz"
-          - "-framework"
-          - "Metal"
-          - "-framework"
-          - "MetalKit"
-          - "-framework"
-          - "MetalFX"
-          - "-framework"
-          - "VideoToolbox"
           - "-framework"
           - "AVFoundation"
           - "-framework"
           - "AudioToolbox"
-          - "-framework"
-          - "CoreMedia"
-          - "-framework"
-          - "CoreVideo"
-          - "-framework"
-          - "GameController"
-          - "-framework"
-          - "CoreHaptics"
-          - "-framework"
-          - "WebKit"
-          - "-framework"
-          - "Security"
-          - "-framework"
-          - "SystemConfiguration"
     postBuildScripts:
-      - name: Copy Shaders & Seed Consoles
+      - name: Seed Consoles
         basedOnDependencyAnalysis: false
         script: |
-          cp "${PROJECT_DIR}/Sources/Playbits/Rendering/MetalVideoShaders.metal" "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/MetalVideoShaders.metal"
           if [ "${PLAYBITS_SEED_DATA:-0}" = "1" ]; then
             SEED_SRC="$HOME/Library/Application Support/Playbits"
             SEED_DST="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/SeedData"

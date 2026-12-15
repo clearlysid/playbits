@@ -37,14 +37,13 @@ Requires **macOS 15+**, **Xcode 16+**, and **Homebrew**.
 
 ```bash
 ./scripts/setup-deps.sh
-./build-app.sh
-open Playbits.app
+make open
 ```
 
 Or open the generated Xcode project directly:
 
 ```bash
-xcodegen generate
+make project
 open Playbits.xcodeproj
 ```
 
@@ -52,15 +51,16 @@ open Playbits.xcodeproj
 
 ```bash
 ./scripts/setup-deps.sh --ios
-PLAYBITS_DEV_TEAM="YOUR_TEAM_ID" xcodegen generate
-xcodebuild -project Playbits.xcodeproj -scheme Playbits-iOS -destination 'generic/platform=iOS' -derivedDataPath .build-ios -allowProvisioningUpdates build
+make ipad PLAYBITS_DEV_TEAM="YOUR_TEAM_ID"
 ```
 
 Then install to a connected iPad:
 
 ```bash
-xcrun devicectl device install app --device <DEVICE_UDID> .build-ios/Build/Products/Debug-iphoneos/Playbits.app
+make ipad-install DEVICE="<DEVICE_UDID>" PLAYBITS_DEV_TEAM="YOUR_TEAM_ID"
 ```
+
+Tip: save `PLAYBITS_DEV_TEAM` and `DEVICE` in a gitignored `local.mk` file so you can just run `make ipad-install`.
 
 ## License
 

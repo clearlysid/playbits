@@ -13,7 +13,8 @@ DerivedData/
 # Third-party native C/C++ builds (fetched via scripts/setup-deps.sh)
 ThirdParty/
 
-# Personal credentials / local seed data (never commit)
+# Personal credentials / local config (never commit)
+local.mk
 SeedData/
 *auth.json
 playstation.json
