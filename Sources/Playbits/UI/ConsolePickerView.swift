@@ -15,74 +15,15 @@ struct ConsolePickerView: View {
         appState.activeConsole != nil
     }
 
-    #if os(macOS)
-    private static let backdropImage: NSImage? = {
-        guard let url = PlaybitsResources.bundle.url(forResource: "backdrop", withExtension: "jpg") else {
-            return nil
-        }
-        return NSImage(contentsOf: url)
-    }()
-
-    private static let logoImage: NSImage? = {
-        guard let url = PlaybitsResources.bundle.url(forResource: "playbit_logo", withExtension: "png") else {
-            return nil
-        }
-        return NSImage(contentsOf: url)
-    }()
-    #elseif os(iOS)
-    private static let backdropImage: UIImage? = {
-        guard let url = PlaybitsResources.bundle.url(forResource: "backdrop", withExtension: "jpg") else {
-            return nil
-        }
-        return UIImage(contentsOfFile: url.path)
-    }()
-
-    private static let logoImage: UIImage? = {
-        guard let url = PlaybitsResources.bundle.url(forResource: "playbit_logo", withExtension: "png") else {
-            return nil
-        }
-        return UIImage(contentsOfFile: url.path)
-    }()
-    #endif
-
-    @ViewBuilder
-    private var backdropSwiftUIImage: some View {
-        #if os(macOS)
-        if let img = Self.backdropImage {
-            Image(nsImage: img).resizable()
-        }
-        #elseif os(iOS)
-        if let img = Self.backdropImage {
-            Image(uiImage: img).resizable()
-        }
-        #endif
-    }
-
-    @ViewBuilder
-    private var logoSwiftUIImage: some View {
-        #if os(macOS)
-        if let img = Self.logoImage {
-            Image(nsImage: img).resizable().interpolation(.high)
-        }
-        #elseif os(iOS)
-        if let img = Self.logoImage {
-            Image(uiImage: img).resizable().interpolation(.high)
-        }
-        #endif
-    }
-
     var body: some View {
         ZStack {
             // Full-bleed GTA 6 backdrop with Xbox-style bottom vignette
             GeometryReader { geo in
-                if Self.backdropImage != nil {
-                    backdropSwiftUIImage
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                } else {
-                    Color(red: 0.06, green: 0.07, blue: 0.10)
-                }
+                Image("backdrop")
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
             }
             .ignoresSafeArea()
 
@@ -176,12 +117,12 @@ struct ConsolePickerView: View {
     private var headerBar: some View {
         HStack {
             VStack(alignment: .leading, spacing: 18) {
-                if Self.logoImage != nil {
-                    logoSwiftUIImage
-                        .aspectRatio(contentMode: .fit)
-                        .frame(height: 48)
-                        .shadow(color: .black.opacity(0.22), radius: 4, y: 1)
-                }
+                Image("playbit_logo")
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(height: 48)
+                    .shadow(color: .black.opacity(0.22), radius: 4, y: 1)
 
                 Text("Stream games from yours or your friends' consoles or game subscriptions. Good luck, have fun!")
                     .font(.system(size: 18, weight: .medium))

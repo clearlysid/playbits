@@ -91,11 +91,11 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
     private func buildPipelines() {
         let library: MTLLibrary? =
-            (try? device.makeDefaultLibrary(bundle: PlaybitsResources.bundle))
+            (try? device.makeDefaultLibrary(bundle: .main))
             ?? device.makeDefaultLibrary()
             ?? {
                 guard
-                    let url = PlaybitsResources.bundle.url(forResource: "MetalVideoShaders", withExtension: "metal"),
+                    let url = Bundle.main.url(forResource: "MetalVideoShaders", withExtension: "metal"),
                     let source = try? String(contentsOf: url, encoding: .utf8)
                 else { return nil }
                 return try? device.makeLibrary(source: source, options: nil)

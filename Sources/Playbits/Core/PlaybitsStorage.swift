@@ -3,10 +3,6 @@ import AppKit
 #endif
 import Foundation
 
-enum PlaybitsResources {
-    static let bundle: Bundle = .main
-}
-
 /// Centralized, portable storage for Playbits tokens, credentials, and paired consoles.
 /// Lives at `~/Library/Application Support/Playbits` on macOS and `<AppSandbox>/Library/Application Support/Playbits` on iOS/iPadOS.
 /// On first launch (e.g. fresh iPad install), automatically seeds any JSON files bundled in `SeedData/`.

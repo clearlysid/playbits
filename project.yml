@@ -58,10 +58,6 @@ targetTemplates:
       - path: Sources/Playbits
         excludes:
           - "Resources/**"
-      - path: Sources/Playbits/Resources/backdrop.jpg
-        buildPhase: resources
-      - path: Sources/Playbits/Resources/playbit_logo.png
-        buildPhase: resources
       - path: Sources/Playbits/Resources/Assets.xcassets
         buildPhase: resources
     dependencies:
