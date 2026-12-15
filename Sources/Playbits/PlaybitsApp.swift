@@ -49,10 +49,6 @@ struct PlaybitsApp: App {
             userDriverDelegate: nil
         )
         NSApplication.shared.setActivationPolicy(.regular)
-        if let iconURL = PlaybitsResources.bundle.url(forResource: "AppIcon", withExtension: "png"),
-           let iconImage = NSImage(contentsOf: iconURL) {
-            NSApplication.shared.applicationIconImage = iconImage
-        }
         NSApplication.shared.activate(ignoringOtherApps: true)
         #elseif os(iOS)
         let audioSession = AVAudioSession.sharedInstance()

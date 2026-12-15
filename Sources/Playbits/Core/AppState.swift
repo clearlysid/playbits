@@ -1,33 +1,9 @@
 import Foundation
 import SwiftUI
 
-enum PlatformFilter: Hashable, CaseIterable, Identifiable {
-    case all
-    case platform(ConsolePlatform)
-
-    static var allCases: [PlatformFilter] {
-        [.all] + ConsolePlatform.allCases.map { .platform($0) }
-    }
-
-    var id: String {
-        switch self {
-        case .all: return "all"
-        case .platform(let p): return p.rawValue
-        }
-    }
-
-    var title: String {
-        switch self {
-        case .all: return "All"
-        case .platform(let p): return p.displayName
-        }
-    }
-}
-
 @MainActor
 final class AppState: ObservableObject {
     @Published var consoles: [StreamConsole] = []
-    @Published var selectedFilter: PlatformFilter = .all
     @Published var selectedIndex: Int = 0
     @Published var isLoadingConsoles = false
     @Published var errorMessage: String? = nil
@@ -102,17 +78,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    var filteredConsoles: [StreamConsole] {
-        switch selectedFilter {
-        case .all:
-            return consoles
-        case .platform(let p):
-            return consoles.filter { $0.platform == p }
-        }
-    }
-
-    private static let demoConsoles: [StreamConsole] = []
-
     func refreshConsoles(silent: Bool = false) async {
         if !silent {
             isLoadingConsoles = true
@@ -132,10 +97,6 @@ final class AppState: ObservableObject {
             }
         }
 
-        for demo in Self.demoConsoles where !discovered.contains(where: { $0.id == demo.id }) {
-            discovered.append(demo)
-        }
-
         if !discovered.isEmpty || !silent {
             consoles = discovered
         }
@@ -150,10 +111,6 @@ final class AppState: ObservableObject {
     }
 
     func connect(to console: StreamConsole) {
-        if console.id.hasPrefix("demo-") {
-            errorMessage = "\(console.name) is a demo console."
-            return
-        }
         guard let source = sources.first(where: { $0.platform == console.platform }) else {
             errorMessage = "No backend registered for \(console.platform.displayName)"
             return

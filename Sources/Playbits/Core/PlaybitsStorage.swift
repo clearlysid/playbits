@@ -4,13 +4,7 @@ import AppKit
 import Foundation
 
 enum PlaybitsResources {
-    static var bundle: Bundle {
-        #if SWIFT_PACKAGE
-        return Bundle.module
-        #else
-        return Bundle.main
-        #endif
-    }
+    static let bundle: Bundle = .main
 }
 
 /// Centralized, portable storage for Playbits tokens, credentials, and paired consoles.

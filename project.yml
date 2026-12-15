@@ -39,9 +39,7 @@ targets:
         buildPhase: resources
       - path: Sources/Playbits/Resources/playbit_logo.png
         buildPhase: resources
-      - path: Sources/Playbits/Resources/AppIcon.png
-        buildPhase: resources
-      - path: Sources/Playbits/Resources/AppIcon.icns
+      - path: Sources/Playbits/Resources/Assets.xcassets
         buildPhase: resources
     dependencies:
       - package: WebRTC
@@ -51,6 +49,7 @@ targets:
         PRODUCT_NAME: Playbits
         PRODUCT_BUNDLE_IDENTIFIER: play.bits.dev
         INFOPLIST_FILE: macOS/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SPARKLE_PUBLIC_ED_KEY: "${SPARKLE_PUBLIC_ED_KEY}"
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "-"
@@ -160,7 +159,7 @@ targets:
         buildPhase: resources
       - path: Sources/Playbits/Resources/playbit_logo.png
         buildPhase: resources
-      - path: iOS/Assets.xcassets
+      - path: Sources/Playbits/Resources/Assets.xcassets
         buildPhase: resources
       - path: iOS/PrivacyInfo.xcprivacy
         buildPhase: resources

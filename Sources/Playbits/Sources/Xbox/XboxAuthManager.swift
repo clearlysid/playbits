@@ -61,8 +61,6 @@ final class XboxAuthManager: @unchecked Sendable {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 20
         self.session = URLSession(configuration: config)
-
-        migrateLegacyNodeTokensIfNeeded()
     }
 
     var isSignedIn: Bool {
@@ -89,36 +87,6 @@ final class XboxAuthManager: @unchecked Sendable {
 
     func invalidateStreamingCache() {
         cachedStreamingAuth = nil
-    }
-
-    /// One-time migration from the old Node `.xbox.tokens.json` if Playbits has no saved Xbox auth yet.
-    private func migrateLegacyNodeTokensIfNeeded() {
-        guard !FileManager.default.fileExists(atPath: fileURL.path) else { return }
-        let candidatePaths = [
-            FileManager.default.currentDirectoryPath + "/.xbox.tokens.json",
-            FileManager.default.currentDirectoryPath + "/../.xbox.tokens.json",
-            NSHomeDirectory() + "/code/gtax/.xbox.tokens.json",
-        ]
-        for path in candidatePaths {
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let userToken = json["userToken"] as? [String: Any]
-            else { continue }
-
-            let container = (userToken["data"] as? [String: Any]) ?? userToken
-            guard let access = container["access_token"] as? String,
-                  let refresh = container["refresh_token"] as? String
-            else { continue }
-
-            // Mark as expired so we immediately refresh cleanly via Microsoft's token endpoint
-            let migrated = XboxAuthTokens(
-                accessToken: access,
-                refreshToken: refresh,
-                expiresAt: Date.distantPast
-            )
-            saveTokens(migrated)
-            return
-        }
     }
 
     // MARK: - Device Code Flow
