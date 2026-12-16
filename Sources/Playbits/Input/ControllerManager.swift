@@ -18,6 +18,7 @@ enum ControllerNavAction {
 final class ControllerManager: ObservableObject {
     @Published private(set) var connectedControllerName: String? = nil
     @Published private(set) var cancelHoldProgress: Double = 0.0
+    @Published private(set) var confirmHoldProgress: Double = 0.0
 
     var isStreaming = false {
         didSet {
@@ -25,6 +26,25 @@ final class ControllerManager: ObservableObject {
         }
     }
     var isConnecting = false
+    var requiresHoldToConfirm = false {
+        didSet {
+            if !requiresHoldToConfirm {
+                resetConfirmHoldIfNeeded()
+            }
+        }
+    }
+    var isWindowFocused = true {
+        didSet {
+            keyboardMouse?.isWindowFocused = isWindowFocused
+            if !isWindowFocused {
+                resetCancelHoldIfNeeded()
+                resetConfirmHoldIfNeeded()
+                if isStreaming {
+                    onGamepadState?(.neutral)
+                }
+            }
+        }
+    }
     var keyboardMouse: KeyboardMouseInputManager?
     var onNavAction: ((ControllerNavAction) -> Void)?
     var onCancelHoldCompleted: (() -> Void)?
@@ -41,6 +61,10 @@ final class ControllerManager: ObservableObject {
     private var bHoldTriggered = false
     private var lastReportedCancelProgress: Double = 0.0
     private let cancelHoldDuration: TimeInterval = 0.75
+    private var aHoldStartTime: TimeInterval? = nil
+    private var aHoldTriggered = false
+    private var lastReportedConfirmProgress: Double = 0.0
+    private let confirmHoldDuration: TimeInterval = 0.85
 
     init() {
         NotificationCenter.default.addObserver(
@@ -97,7 +121,7 @@ final class ControllerManager: ObservableObject {
     }
 
     func playRumble(_ event: RumbleEvent) {
-        guard let engine = hapticEngine else { return }
+        guard isWindowFocused, let engine = hapticEngine else { return }
         let intensityValue = max(event.leftMotor, event.rightMotor)
         guard intensityValue > 0.01 else { return }
 
@@ -123,10 +147,16 @@ final class ControllerManager: ObservableObject {
     }
 
     private func pollTick() {
+        guard isWindowFocused else {
+            resetCancelHoldIfNeeded()
+            resetConfirmHoldIfNeeded()
+            return
+        }
         let controllerState: GamepadState? = activeController?.extendedGamepad.map { readState(from: $0) }
 
         if isStreaming {
             resetCancelHoldIfNeeded()
+            resetConfirmHoldIfNeeded()
             let kmState = keyboardMouse?.sampleState() ?? .neutral
             let merged: GamepadState
             if let controllerState {
@@ -136,6 +166,7 @@ final class ControllerManager: ObservableObject {
             }
             onGamepadState?(merged)
         } else if isConnecting {
+            resetConfirmHoldIfNeeded()
             if let controllerState {
                 handleConnectingHoldToCancel(state: controllerState)
                 prevMenuState = controllerState
@@ -187,6 +218,17 @@ final class ControllerManager: ObservableObject {
         }
     }
 
+    private func resetConfirmHoldIfNeeded() {
+        aHoldStartTime = nil
+        aHoldTriggered = false
+        if lastReportedConfirmProgress != 0.0 {
+            lastReportedConfirmProgress = 0.0
+            DispatchQueue.main.async { [weak self] in
+                self?.confirmHoldProgress = 0.0
+            }
+        }
+    }
+
     private func readState(from gp: GCExtendedGamepad) -> GamepadState {
         var s = GamepadState()
         s.a = gp.buttonA.isPressed
@@ -231,7 +273,31 @@ final class ControllerManager: ObservableObject {
 
         if state.dpadLeft && !prevMenuState.dpadLeft { emit(.left) }
         if state.dpadRight && !prevMenuState.dpadRight { emit(.right) }
-        if state.a && !prevMenuState.a { emit(.confirm) }
+        if requiresHoldToConfirm {
+            if state.a {
+                if aHoldStartTime == nil {
+                    aHoldStartTime = now
+                    aHoldTriggered = false
+                }
+                let elapsed = now - (aHoldStartTime ?? now)
+                let progress = min(1.0, max(0.0, elapsed / confirmHoldDuration))
+                if abs(progress - lastReportedConfirmProgress) >= 0.015 || progress >= 1.0 {
+                    lastReportedConfirmProgress = progress
+                    DispatchQueue.main.async { [weak self] in
+                        self?.confirmHoldProgress = progress
+                    }
+                }
+                if progress >= 1.0 && !aHoldTriggered {
+                    aHoldTriggered = true
+                    emit(.confirm)
+                }
+            } else {
+                resetConfirmHoldIfNeeded()
+            }
+        } else {
+            resetConfirmHoldIfNeeded()
+            if state.a && !prevMenuState.a { emit(.confirm) }
+        }
         if state.b && !prevMenuState.b { emit(.back) }
         if state.y && !prevMenuState.y { emit(.refresh) }
         if state.leftShoulder && !prevMenuState.leftShoulder { emit(.prevTab) }

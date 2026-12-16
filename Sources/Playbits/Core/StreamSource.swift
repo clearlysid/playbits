@@ -38,7 +38,7 @@ public enum ConsolePlatform: String, CaseIterable, Identifiable, Codable, Sendab
     }
 }
 
-public struct StreamConsole: Identifiable, Hashable, Sendable {
+public struct StreamConsole: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let name: String
     public let model: String
@@ -46,6 +46,7 @@ public struct StreamConsole: Identifiable, Hashable, Sendable {
     public let powerState: String
     public let subtitle: String
     public let accountId: String?
+    public let liveStatus: String?
 
     public init(
         id: String,
@@ -54,7 +55,8 @@ public struct StreamConsole: Identifiable, Hashable, Sendable {
         platform: ConsolePlatform,
         powerState: String,
         subtitle: String = "",
-        accountId: String? = nil
+        accountId: String? = nil,
+        liveStatus: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -63,11 +65,16 @@ public struct StreamConsole: Identifiable, Hashable, Sendable {
         self.powerState = powerState
         self.subtitle = subtitle
         self.accountId = accountId
+        self.liveStatus = liveStatus
     }
 
     public var isAwake: Bool {
         let state = powerState.lowercased()
         return state == "on" || state == "connectedstandby" || state == "standby" || state.contains("remote") || state.contains("ready")
+    }
+
+    public var isInGame: Bool {
+        liveStatus?.hasPrefix("Playing ") == true
     }
 
     public var displayModel: String {

@@ -37,14 +37,18 @@ final class PlayStationStreamSource: StreamSource {
         var stored = store.load()
         let signedInAccounts = psnAuth.accounts
 
-        // Discover PS5 & PS4 consoles across all signed-in PSN accounts
+        // Discover PS5 & PS4 consoles and live PSN presence across all signed-in PSN accounts
         var firstAccountError: Error?
         var anyAccountSucceeded = false
+        var liveStatusByAccountId: [String: String] = [:]
         for account in signedInAccounts {
             do {
                 let tokens = try await psnAuth.getValidTokens(forAccountId: account.psnAccountIdBase64)
                 let remoteDevices = listPSNDevices(accessToken: tokens.accessToken)
                 anyAccountSucceeded = true
+                if let presenceStatus = await fetchPSNLiveStatus(accessToken: tokens.accessToken) {
+                    liveStatusByAccountId[tokens.psnAccountIdBase64] = presenceStatus
+                }
                 for dev in remoteDevices {
                     if let idx = stored.firstIndex(where: {
                         $0.duidHex == dev.duidHex &&
@@ -92,15 +96,56 @@ final class PlayStationStreamSource: StreamSource {
             } else {
                 subtitle = reg.host
             }
+            let liveStatus = liveStatusByAccountId[reg.psnAccountIdBase64] ?? (reg.duidHex == nil ? "Online" : "Unavailable")
             return StreamConsole(
                 id: reg.id,
                 name: reg.name,
                 model: reg.isPS5 ? "PlayStation 5" : "PlayStation 4",
                 platform: .playstation,
                 powerState: reg.duidHex != nil ? "PSN Remote" : "LAN Ready",
-                subtitle: subtitle
+                subtitle: subtitle,
+                accountId: reg.psnAccountIdBase64.isEmpty ? nil : reg.psnAccountIdBase64,
+                liveStatus: liveStatus
             )
         }
+    }
+
+    private struct PSNProfile2DTO: Decodable {
+        struct Profile: Decodable {
+            struct Presence: Decodable {
+                let onlineStatus: String?
+                let platform: String?
+                let titleName: String?
+            }
+            let presences: [Presence]?
+        }
+        let profile: Profile?
+    }
+
+    private func fetchPSNLiveStatus(accessToken: String) async -> String? {
+        guard let url = URL(string: "https://us-prof.np.community.playstation.net/userProfile/v1/users/me/profile2?fields=onlineId,presences(@titleInfo,hasBroadcastData)") else {
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("en-US", forHTTPHeaderField: "Accept-Language")
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let dto = try? JSONDecoder().decode(PSNProfile2DTO.self, from: data),
+              let presence = dto.profile?.presences?.first
+        else { return nil }
+
+        let online = (presence.onlineStatus ?? "").lowercased() == "online"
+        if online {
+            if let title = presence.titleName?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                return "Playing \(title)"
+            }
+            return "Online"
+        }
+        return "Unavailable"
     }
 
     func createSession(for console: StreamConsole) -> StreamSession {

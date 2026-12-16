@@ -3,8 +3,21 @@ import SwiftUI
 
 @MainActor
 final class AppState: ObservableObject {
-    @Published var consoles: [StreamConsole] = []
-    @Published var selectedIndex: Int = 0
+    @Published var consoles: [StreamConsole] = [] {
+        didSet { syncConfirmHoldRequirement() }
+    }
+    @Published var selectedIndex: Int = 0 {
+        didSet { syncConfirmHoldRequirement() }
+    }
+
+    var selectedConsoleIsInGame: Bool {
+        guard selectedIndex >= 0, selectedIndex < consoles.count else { return false }
+        return consoles[selectedIndex].isInGame
+    }
+
+    private func syncConfirmHoldRequirement() {
+        controllerManager.requiresHoldToConfirm = selectedConsoleIsInGame
+    }
     @Published var isLoadingConsoles = false
     @Published var errorMessage: String? = nil
 
@@ -21,6 +34,7 @@ final class AppState: ObservableObject {
     @Published var showPSNLoginSheet = false
     @Published var showGFNLoginSheet = false
     @Published var showGFNGamePicker = false
+    @Published var showSettingsSheet = false
     @Published var isPSNSignedIn = false
     @Published var isXboxSignedIn = false
     @Published var isGFNSignedIn = false
@@ -40,9 +54,11 @@ final class AppState: ObservableObject {
     private var activeSession: StreamSession?
     private weak var activeRenderer: MetalVideoRenderer?
     private var backgroundRefreshTask: Task<Void, Never>?
+    private let consolesCacheURL = PlaybitsStorage.fileURL("consoles_cache.json")
 
     init() {
         syncAccountState()
+        loadCachedConsoles()
         controllerManager.keyboardMouse = keyboardMouseManager
         keyboardMouseManager.onEscapePressed = { [weak self] in
             Task { @MainActor in
@@ -86,27 +102,73 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func loadCachedConsoles() {
+        guard let data = try? Data(contentsOf: consolesCacheURL),
+              let cached = try? JSONDecoder().decode([StreamConsole].self, from: data),
+              !cached.isEmpty else { return }
+        // Clear liveStatus on cold boot so cards never show stale presence before live refresh
+        consoles = cached.map {
+            StreamConsole(
+                id: $0.id,
+                name: $0.name,
+                model: $0.model,
+                platform: $0.platform,
+                powerState: $0.powerState,
+                subtitle: $0.subtitle,
+                accountId: $0.accountId,
+                liveStatus: nil
+            )
+        }
+    }
+
+    private func saveCachedConsoles(_ items: [StreamConsole]) {
+        if let data = try? PlaybitsStorage.prettyEncoder.encode(items) {
+            try? data.write(to: consolesCacheURL, options: .atomic)
+        }
+    }
+
     func refreshConsoles(silent: Bool = false) async {
-        if !silent {
+        if !silent && consoles.isEmpty {
             isLoadingConsoles = true
         }
         errorMessage = nil
-        var discovered: [StreamConsole] = []
+
+        let activeSources = sources.enumerated().filter { $0.element.isAvailable }
+        var resultsByOrder: [Int: [StreamConsole]] = [:]
         var firstError: String?
 
-        for source in sources where source.isAvailable {
-            do {
-                let items = try await source.fetchConsoles()
-                discovered.append(contentsOf: items)
-            } catch {
-                if firstError == nil {
-                    firstError = "\(source.platform.displayName): \(error.localizedDescription)"
+        await withTaskGroup(of: (Int, String, Result<[StreamConsole], Error>).self) { group in
+            for (order, source) in activeSources {
+                let platformName = source.platform.displayName
+                group.addTask {
+                    do {
+                        let items = try await source.fetchConsoles()
+                        return (order, platformName, .success(items))
+                    } catch {
+                        return (order, platformName, .failure(error))
+                    }
+                }
+            }
+
+            for await (order, platformName, result) in group {
+                switch result {
+                case .success(let items):
+                    resultsByOrder[order] = items
+                case .failure(let error):
+                    if firstError == nil {
+                        firstError = "\(platformName): \(error.localizedDescription)"
+                    }
                 }
             }
         }
 
-        if !discovered.isEmpty || !silent {
-            consoles = discovered
+        let discovered = resultsByOrder.keys.sorted().flatMap { resultsByOrder[$0] ?? [] }
+
+        if !discovered.isEmpty || (!silent && firstError == nil) {
+            if consoles != discovered {
+                consoles = discovered
+            }
+            saveCachedConsoles(discovered)
         }
         let totalCards = consoles.count + 1 // +1 for the "Add Console" card
         if selectedIndex >= totalCards {

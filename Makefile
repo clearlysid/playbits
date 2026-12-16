@@ -40,6 +40,7 @@ mac-release: project
 		build
 	rm -rf Playbits.app
 	cp -a .build-macos/Build/Products/Release/Playbits.app Playbits.app
+	codesign --force --deep --sign - Playbits.app 2>/dev/null || true
 
 open: mac
 	open Playbits.app

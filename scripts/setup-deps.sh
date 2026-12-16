@@ -31,25 +31,78 @@ if [ ! -f "$THIRD_PARTY/chiaki-ng/lib/src/remote/turn_proxy.c" ] && [ -f "$SCRIP
     git -C "$THIRD_PARTY/chiaki-ng" apply "$SCRIPT_DIR/patches/chiaki-ng-turn-relay.patch"
 fi
 
-echo "==> Building libchiaki for macOS..."
+echo "==> Building macOS arm64 (15.0+) static dependencies..."
+DEPS_SRC="$THIRD_PARTY/ios-deps/src"
+MACOS_INSTALL="$THIRD_PARTY/macos-deps/install"
+mkdir -p "$DEPS_SRC" "$MACOS_INSTALL"
+
+# 1. Opus (macOS 15.0)
+if [ ! -d "$DEPS_SRC/opus" ]; then
+    git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git "$DEPS_SRC/opus"
+fi
+cmake -S "$DEPS_SRC/opus" -B "$DEPS_SRC/opus/build-macos" -G Ninja \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+    -DCMAKE_INSTALL_PREFIX="$MACOS_INSTALL" -DBUILD_SHARED_LIBS=OFF \
+    -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF
+cmake --build "$DEPS_SRC/opus/build-macos"
+cmake --install "$DEPS_SRC/opus/build-macos"
+
+# 2. libevent (macOS 15.0 — disable EVENT__HAVE_PIPE2 so macOS 27 SDK doesn't link _pipe2)
+if [ ! -d "$DEPS_SRC/libevent" ]; then
+    git clone --depth 1 --branch release-2.1.12-stable https://github.com/libevent/libevent.git "$DEPS_SRC/libevent"
+fi
+rm -rf "$DEPS_SRC/libevent/build-macos"
+MACOSX_DEPLOYMENT_TARGET=15.0 cmake -S "$DEPS_SRC/libevent" -B "$DEPS_SRC/libevent/build-macos" -G Ninja \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+    -DCMAKE_C_FLAGS="-mmacosx-version-min=15.0" \
+    -DEVENT__HAVE_PIPE2=OFF -DEVENT__HAVE_ACCEPT4=OFF \
+    -DCMAKE_INSTALL_PREFIX="$MACOS_INSTALL" -DEVENT__LIBRARY_TYPE=STATIC \
+    -DEVENT__DISABLE_OPENSSL=ON -DEVENT__DISABLE_BENCHMARK=ON \
+    -DEVENT__DISABLE_TESTS=ON -DEVENT__DISABLE_REGRESS=ON -DEVENT__DISABLE_SAMPLES=ON
+cmake --build "$DEPS_SRC/libevent/build-macos"
+cmake --install "$DEPS_SRC/libevent/build-macos"
+
+# 3. OpenSSL 3.4 (macOS 15.0)
+if [ ! -d "$DEPS_SRC/openssl-3.4.1" ]; then
+    curl -sL https://github.com/openssl/openssl/releases/download/openssl-3.4.1/openssl-3.4.1.tar.gz | tar xz -C "$DEPS_SRC"
+fi
+if [ ! -f "$MACOS_INSTALL/lib/libssl.a" ]; then
+    (
+        cd "$DEPS_SRC/openssl-3.4.1"
+        make distclean >/dev/null 2>&1 || true
+        ./Configure darwin64-arm64-cc no-shared no-tests no-ui-console -mmacosx-version-min=15.0 --prefix="$MACOS_INSTALL"
+        make -j"$(sysctl -n hw.ncpu)" build_libs
+        make install_dev
+    )
+fi
+
+echo "==> Building libchiaki for macOS (arm64, deployment target 15.0)..."
 cd "$THIRD_PARTY/chiaki-ng"
-BREW_PREFIX="$(brew --prefix)"
-OPENSSL_ROOT="$(brew --prefix openssl@3)"
-cmake -S . -B build -G Ninja \
-    -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT" \
-    -DOPENSSL_INCLUDE_DIR="$OPENSSL_ROOT/include" \
-    -DCHIAKI_ENABLE_GUI=OFF \
-    -DCHIAKI_ENABLE_CLI=OFF \
-    -DCHIAKI_ENABLE_TESTS=OFF \
-    -DCHIAKI_ENABLE_FFMPEG_DECODER=OFF \
-    -DCHIAKI_ENABLE_SETSU=OFF \
-    -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF \
-    -DCHIAKI_ENABLE_STEAM_SHORTCUT=OFF \
-    -DCHIAKI_ENABLE_RUDP=ON \
-    -DCHIAKI_LIB_ENABLE_OPUS=ON
-# Ensure OpenSSL 3 headers precede Homebrew's default include dir (avoids OpenSSL 4 header mismatch)
-if [ -f build/build.ninja ]; then
-    sed -i '' "s|-isystem $OPENSSL_ROOT/include||g; s|-I$BREW_PREFIX/include|-I$OPENSSL_ROOT/include -I$BREW_PREFIX/include|g" build/build.ninja
+rm -rf build
+MACOSX_DEPLOYMENT_TARGET=15.0 cmake -S . -B build -G Ninja \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+    -DCMAKE_C_FLAGS="-mmacosx-version-min=15.0" \
+    -DCMAKE_CXX_FLAGS="-mmacosx-version-min=15.0" \
+    -DCMAKE_PREFIX_PATH="$MACOS_INSTALL" \
+    -DPKG_CONFIG_EXECUTABLE=OFF \
+    -DOPENSSL_ROOT_DIR="$MACOS_INSTALL" -DOPENSSL_INCLUDE_DIR="$MACOS_INSTALL/include" \
+    -DOPENSSL_SSL_LIBRARY="$MACOS_INSTALL/lib/libssl.a" -DOPENSSL_CRYPTO_LIBRARY="$MACOS_INSTALL/lib/libcrypto.a" \
+    -DLIBEVENT_INCLUDE_DIRS="$MACOS_INSTALL/include" \
+    -DLIBEVENT_LIBRARIES="$MACOS_INSTALL/lib/libevent.a;$MACOS_INSTALL/lib/libevent_pthreads.a" \
+    -DOpus_INCLUDE_DIRS="$MACOS_INSTALL/include/opus" -DOpus_LIBRARIES="$MACOS_INSTALL/lib/libopus.a" \
+    -DCHIAKI_ENABLE_GUI=OFF -DCHIAKI_ENABLE_CLI=OFF -DCHIAKI_ENABLE_TESTS=OFF \
+    -DCHIAKI_ENABLE_FFMPEG_DECODER=OFF -DCHIAKI_ENABLE_PI_DECODER=OFF \
+    -DCHIAKI_ENABLE_SPEEX=OFF -DCHIAKI_ENABLE_SETSU=OFF \
+    -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF -DCHIAKI_ENABLE_STEAM_SHORTCUT=OFF \
+    -DCHIAKI_ENABLE_RUDP=ON -DCHIAKI_LIB_ENABLE_OPUS=ON -DCHIAKI_LIB_ENABLE_MBEDTLS=OFF \
+    -DCHIAKI_LIB_JSONC_EXTERNAL_PROJECT=ON -DCHIAKI_LIB_MINIUPNPC_EXTERNAL_PROJECT=ON \
+    -DCURL_USE_OPENSSL=ON -DCURL_USE_MBEDTLS=OFF -DCURL_USE_SECTRANSP=OFF \
+    -DUSE_LIBIDN2=OFF -DUSE_NGHTTP2=OFF -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF -DENABLE_ARES=OFF
+NANOPB_GEN="$(brew --prefix)/bin/nanopb_generator.py"
+if [ -f "$NANOPB_GEN" ]; then
+    sed -i '' "s|$THIRD_PARTY/chiaki-ng/third-party/nanopb/generator/nanopb_generator.py|$NANOPB_GEN|g" build/build.ninja
 fi
 cmake --build build --target chiaki-lib
 

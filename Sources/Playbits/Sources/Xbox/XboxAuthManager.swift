@@ -89,6 +89,7 @@ final class XboxAuthManager: @unchecked Sendable {
     private let lock = NSLock()
     private let session: URLSession
     private var cachedStreamingAuth: [String: XboxStreamingSessionAuth] = [:]
+    private var cachedXBLPresenceAuth: [String: (header: String, expiresAt: Date)] = [:]
 
     init(
         accountsFileURL: URL = PlaybitsStorage.fileURL("xbox_accounts.json"),
@@ -150,6 +151,7 @@ final class XboxAuthManager: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         cachedStreamingAuth.removeValue(forKey: accountId)
+        cachedXBLPresenceAuth.removeValue(forKey: accountId)
         var map = loadAccountsMapLocked()
         map.removeValue(forKey: accountId)
         saveAccountsMapLocked(map)
@@ -159,12 +161,14 @@ final class XboxAuthManager: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         cachedStreamingAuth.removeAll()
+        cachedXBLPresenceAuth.removeAll()
         saveAccountsMapLocked([:])
     }
 
     func invalidateStreamingCache(forAccountId accountId: String) {
         lock.lock()
         cachedStreamingAuth.removeValue(forKey: accountId)
+        cachedXBLPresenceAuth.removeValue(forKey: accountId)
         lock.unlock()
     }
 
@@ -377,6 +381,26 @@ final class XboxAuthManager: @unchecked Sendable {
             cachedStreamingAuth[accountId] = streamAuth
         }
         return streamAuth
+    }
+
+    /// Returns a cached `XBL3.0 x=<uhs>;<token>` Authorization header for Xbox Live presence APIs (`http://xboxlive.com`).
+    func getXboxLiveAuthHeader(forAccountId accountId: String) async throws -> String {
+        if let cached = lock.withLock({ cachedXBLPresenceAuth[accountId] }),
+           cached.expiresAt > Date().addingTimeInterval(60) {
+            return cached.header
+        }
+
+        let userTokens = try await getValidUserTokens(forAccountId: accountId)
+        let xblResult = try await authenticateXboxLive(msalAccessToken: userTokens.accessToken)
+        let xsts = try await authorizeXSTS(xblUserToken: xblResult.token, relyingParty: "http://xboxlive.com")
+        guard let uhs = xsts.userHash ?? xblResult.userHash, !uhs.isEmpty else {
+            throw XboxAuthError.decodingError("Missing Xbox Live user hash for presence")
+        }
+        let header = "XBL3.0 x=\(uhs);\(xsts.token)"
+        lock.withLock {
+            cachedXBLPresenceAuth[accountId] = (header: header, expiresAt: Date().addingTimeInterval(6 * 3600))
+        }
+        return header
     }
 
     /// Fetches the short-lived MSAL console transfer token (`lpt`) required by `/connect` when waking a console.

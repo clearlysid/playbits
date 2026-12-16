@@ -34,6 +34,17 @@ final class KeyboardMouseInputManager: ObservableObject {
         }
     }
 
+    var isWindowFocused: Bool = true {
+        didSet {
+            if !isWindowFocused {
+                DispatchQueue.main.async { [weak self] in
+                    self?.releaseMouseCapture()
+                }
+                resetState()
+            }
+        }
+    }
+
     var onEscapePressed: (() -> Void)?
 
     private let lock = NSLock()
@@ -80,7 +91,7 @@ final class KeyboardMouseInputManager: ObservableObject {
     @MainActor
     func captureMouse() {
         #if os(macOS)
-        guard isStreaming, !isMouseCaptured else { return }
+        guard isStreaming, isWindowFocused, !isMouseCaptured else { return }
         CGAssociateMouseAndMouseCursorPosition(0)
         NSCursor.hide()
         isMouseCaptured = true
@@ -123,7 +134,7 @@ final class KeyboardMouseInputManager: ObservableObject {
 
     /// Samples current keyboard + mouse state at 125Hz (called from ControllerManager's poll timer).
     func sampleState() -> GamepadState {
-        guard isStreaming else { return .neutral }
+        guard isStreaming, isWindowFocused else { return .neutral }
 
         lock.lock()
         let keys = pressedKeyCodes
@@ -219,7 +230,7 @@ final class KeyboardMouseInputManager: ObservableObject {
     #if os(macOS)
     private func installMacMonitors() {
         let keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            guard let self, self.isStreaming else { return event }
+            guard let self, self.isStreaming, self.isWindowFocused else { return event }
             // Esc (53) releases mouse & toggles HUD
             if event.keyCode == 53 {
                 DispatchQueue.main.async {
@@ -242,7 +253,7 @@ final class KeyboardMouseInputManager: ObservableObject {
         }
 
         let keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyUp]) { [weak self] event in
-            guard let self, self.isStreaming else { return event }
+            guard let self, self.isStreaming, self.isWindowFocused else { return event }
             self.lock.lock()
             self.pressedKeyCodes.remove(event.keyCode)
             self.lock.unlock()
@@ -250,7 +261,7 @@ final class KeyboardMouseInputManager: ObservableObject {
         }
 
         let flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged]) { [weak self] event in
-            guard let self, self.isStreaming else { return event }
+            guard let self, self.isStreaming, self.isWindowFocused else { return event }
             let flags = event.modifierFlags
             self.lock.lock()
             self.modifierShift = flags.contains(.shift)
@@ -260,7 +271,7 @@ final class KeyboardMouseInputManager: ObservableObject {
         }
 
         let mouseMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]) { [weak self] event in
-            guard let self, self.isStreaming, self.isMouseCaptured else { return event }
+            guard let self, self.isStreaming, self.isWindowFocused, self.isMouseCaptured else { return event }
             self.lock.lock()
             self.pendingDeltaX += Double(event.deltaX)
             self.pendingDeltaY += Double(event.deltaY)
@@ -269,7 +280,7 @@ final class KeyboardMouseInputManager: ObservableObject {
         }
 
         let mouseButtonMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]) { [weak self] event in
-            guard let self, self.isStreaming, self.isMouseCaptured else { return event }
+            guard let self, self.isStreaming, self.isWindowFocused, self.isMouseCaptured else { return event }
             self.lock.lock()
             switch event.type {
             case .leftMouseDown: self.leftMouseDown = true

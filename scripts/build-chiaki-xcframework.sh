@@ -12,6 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 THIRD_PARTY="$ROOT_DIR/ThirdParty"
 CHIAKI="$THIRD_PARTY/chiaki-ng"
+MACOS_DEPS="$THIRD_PARTY/macos-deps/install"
 IOS_DEPS="$THIRD_PARTY/ios-deps/install"
 OUT_DIR="$ROOT_DIR/dist"
 WORK="$(mktemp -d)"
@@ -23,9 +24,6 @@ for arg in "$@"; do
         *) echo "Unknown argument: $arg"; exit 1 ;;
     esac
 done
-
-BREW_PREFIX="$(brew --prefix)"
-OPENSSL_PREFIX="$(brew --prefix openssl@3)"
 
 mkdir -p "$WORK/macos" "$WORK/ios" "$WORK/headers" "$OUT_DIR"
 
@@ -58,14 +56,13 @@ libtool -static -o "$WORK/macos/libCChiaki.a" \
     "$CHIAKI/build/third-party/curl/lib/libcurl.a" \
     "$CHIAKI/build/third-party/libjerasure.a" \
     "$CHIAKI/build/third-party/libgf_complete.a" \
-    "$OPENSSL_PREFIX/lib/libssl.a" \
-    "$OPENSSL_PREFIX/lib/libcrypto.a" \
-    "$BREW_PREFIX/lib/libopus.a" \
-    "$BREW_PREFIX/lib/libjson-c.a" \
-    "$BREW_PREFIX/lib/libminiupnpc.a" \
-    "$BREW_PREFIX/lib/libevent.a" \
-    "$BREW_PREFIX/lib/libevent_pthreads.a" \
-    "$BREW_PREFIX/lib/libnghttp2.a"
+    "$CHIAKI/build/_deps/json-c-build/libjson-c.a" \
+    "$CHIAKI/build/_deps/miniupnpc-build/libminiupnpc.a" \
+    "$MACOS_DEPS/lib/libssl.a" \
+    "$MACOS_DEPS/lib/libcrypto.a" \
+    "$MACOS_DEPS/lib/libopus.a" \
+    "$MACOS_DEPS/lib/libevent.a" \
+    "$MACOS_DEPS/lib/libevent_pthreads.a"
 
 echo "==> Compiling cchiaki_bridge.c for iOS (arm64)..."
 xcrun --sdk iphoneos clang \

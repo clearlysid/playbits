@@ -36,7 +36,6 @@ private struct CheckForUpdatesView: View {
 
 @main
 struct PlaybitsApp: App {
-    @StateObject private var appState = AppState()
     #if os(macOS)
     private let updaterController: SPUStandardUpdaterController
     #endif
@@ -60,7 +59,7 @@ struct PlaybitsApp: App {
     var body: some Scene {
         #if os(macOS)
         WindowGroup("Playbits") {
-            rootContent
+            PlaybitsWindowView()
                 .frame(minWidth: 960, minHeight: 600)
                 .preferredColorScheme(.dark)
         }
@@ -78,16 +77,20 @@ struct PlaybitsApp: App {
         }
         #else
         WindowGroup("Playbits") {
-            rootContent
+            PlaybitsWindowView()
                 .preferredColorScheme(.dark)
-                .statusBarHidden(appState.hasEnteredStream)
-                .persistentSystemOverlays(appState.hasEnteredStream ? .hidden : .automatic)
         }
         #endif
     }
+}
 
-    @ViewBuilder
-    private var rootContent: some View {
+private struct PlaybitsWindowView: View {
+    @StateObject private var appState = AppState()
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
+
+    var body: some View {
         ZStack {
             if appState.activeConsole != nil {
                 ActiveStreamView(appState: appState)
@@ -103,5 +106,20 @@ struct PlaybitsApp: App {
             }
         }
         .animation(.easeInOut(duration: 0.45), value: appState.hasEnteredStream)
+        #if os(macOS)
+        .navigationTitle(appState.activeConsole?.name ?? "Playbits")
+        .onAppear {
+            appState.controllerManager.isWindowFocused = (controlActiveState == .key)
+        }
+        .onChange(of: controlActiveState) { _, newState in
+            appState.controllerManager.isWindowFocused = (newState == .key)
+        }
+        .onDisappear {
+            appState.disconnect()
+        }
+        #else
+        .statusBarHidden(appState.hasEnteredStream)
+        .persistentSystemOverlays(appState.hasEnteredStream ? .hidden : .automatic)
+        #endif
     }
 }

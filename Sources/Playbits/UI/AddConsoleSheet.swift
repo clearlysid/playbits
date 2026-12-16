@@ -10,6 +10,8 @@ struct AddConsoleSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
+    private let availablePlatforms: [ConsolePlatform] = [.xbox, .playstation, .geforceNow]
+
     @State private var selectedPlatform: ConsolePlatform = .xbox
     @State private var xboxPrompt: XboxDeviceCodePrompt?
     @State private var xboxError: String?
@@ -33,7 +35,7 @@ struct AddConsoleSheet: View {
             }
 
             HStack(spacing: 10) {
-                ForEach(ConsolePlatform.allCases) { platform in
+                ForEach(availablePlatforms) { platform in
                     let isSelected = selectedPlatform == platform
                     Button {
                         selectedPlatform = platform
@@ -66,13 +68,29 @@ struct AddConsoleSheet: View {
                 case .geforceNow:
                     geforceNowSection
                 case .pc:
-                    pcSection
+                    EmptyView()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .padding(24)
         .frame(width: 540, height: 460)
+        .onKeyPress(.escape) {
+            dismiss()
+            return .handled
+        }
+        .onKeyPress(.leftArrow) {
+            if let idx = availablePlatforms.firstIndex(of: selectedPlatform), idx > 0 {
+                selectedPlatform = availablePlatforms[idx - 1]
+            }
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            if let idx = availablePlatforms.firstIndex(of: selectedPlatform), idx + 1 < availablePlatforms.count {
+                selectedPlatform = availablePlatforms[idx + 1]
+            }
+            return .handled
+        }
         .onDisappear {
             xboxAuthTask?.cancel()
         }
@@ -462,19 +480,4 @@ struct AddConsoleSheet: View {
         }
     }
 
-    private var pcSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("PC / Moonlight (Sunshine / Apollo) backend is planned next and will plug directly into Playbits' MetalFX renderer.")
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-
-            Spacer(minLength: 0)
-
-            HStack {
-                Spacer()
-                Button("Done") { dismiss() }
-                    .buttonStyle(.bordered)
-            }
-        }
-    }
 }

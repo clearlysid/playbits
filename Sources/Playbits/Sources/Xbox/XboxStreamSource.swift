@@ -37,7 +37,10 @@ final class XboxStreamSource: StreamSource {
             let resolvedAccountId = await auth.resolveIdentityIfNeeded(forAccountId: account.accountId)
             let client = XboxSignalingClient(auth: auth, accountId: resolvedAccountId)
             do {
-                let consoles = try await client.fetchConsoles()
+                async let consolesTask = client.fetchConsoles()
+                async let presenceTask = fetchXboxPresence(forAccountId: resolvedAccountId)
+                let consoles = try await consolesTask
+                let presence = await presenceTask
                 let ownerDisplay = auth.account(forAccountId: resolvedAccountId)?.displayName ?? account.displayName
                 for console in consoles {
                     let uniqueId: String
@@ -55,6 +58,8 @@ final class XboxStreamSource: StreamSource {
                         subtitle = console.subtitle
                     }
 
+                    let liveStatus = Self.resolveLiveStatus(powerState: console.powerState, presence: presence)
+
                     let tagged = StreamConsole(
                         id: uniqueId,
                         name: console.name,
@@ -62,7 +67,8 @@ final class XboxStreamSource: StreamSource {
                         platform: .xbox,
                         powerState: console.powerState,
                         subtitle: subtitle,
-                        accountId: resolvedAccountId
+                        accountId: resolvedAccountId,
+                        liveStatus: liveStatus
                     )
                     discovered.append(tagged)
                     newOwners[uniqueId] = (serverId: console.id, accountId: resolvedAccountId)
@@ -93,5 +99,83 @@ final class XboxStreamSource: StreamSource {
         let accountId = owner?.accountId ?? console.accountId ?? ""
         let client = XboxSignalingClient(auth: auth, accountId: accountId)
         return XboxWebRTCSession(console: console, serverId: serverId, signaling: client)
+    }
+
+    // MARK: - Live Presence
+
+    private struct XboxPresenceInfo {
+        let isOnline: Bool
+        let activeGame: String?
+    }
+
+    private struct XboxPresenceDTO: Decodable {
+        struct Device: Decodable {
+            struct Title: Decodable {
+                let name: String?
+                let placement: String?
+                let state: String?
+            }
+            let type: String?
+            let titles: [Title]?
+        }
+        let state: String?
+        let devices: [Device]?
+    }
+
+    private static let ignoredXboxTitles: Set<String> = [
+        "home", "dashboard", "xbox app", "xbox guide", "settings", "microsoft store", "store", "online", ""
+    ]
+
+    private func fetchXboxPresence(forAccountId accountId: String) async -> XboxPresenceInfo? {
+        guard let authHeader = try? await auth.getXboxLiveAuthHeader(forAccountId: accountId) else {
+            return nil
+        }
+        guard let url = URL(string: "https://userpresence.xboxlive.com/users/me?level=all") else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.setValue(authHeader, forHTTPHeaderField: "Authorization")
+        req.setValue("3", forHTTPHeaderField: "x-xbl-contract-version")
+        req.setValue("en-US", forHTTPHeaderField: "Accept-Language")
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let dto = try? JSONDecoder().decode(XboxPresenceDTO.self, from: data)
+        else { return nil }
+
+        let isOnline = (dto.state ?? "").lowercased() == "online"
+        var activeGame: String? = nil
+
+        if isOnline, let devices = dto.devices {
+            // Prefer Xbox console devices (Scarlett = Series X/S, XboxOne, Xbox360)
+            let consoleDevices = devices.filter {
+                let t = ($0.type ?? "").lowercased()
+                return t.contains("scarlett") || t.contains("xbox")
+            }
+            for dev in (consoleDevices.isEmpty ? devices : consoleDevices) {
+                if let title = dev.titles?.first(where: { t in
+                    let active = (t.state ?? "").lowercased() == "active"
+                    let full = (t.placement ?? "").lowercased() == "full"
+                    let name = (t.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    return active && full && !Self.ignoredXboxTitles.contains(name.lowercased())
+                }), let name = title.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                    activeGame = name
+                    break
+                }
+            }
+        }
+        return XboxPresenceInfo(isOnline: isOnline, activeGame: activeGame)
+    }
+
+    private static func resolveLiveStatus(powerState: String, presence: XboxPresenceInfo?) -> String {
+        let pwr = powerState.lowercased()
+        let consoleReachable = (pwr == "on" || pwr == "connectedstandby" || pwr == "standby")
+        if let game = presence?.activeGame, !game.isEmpty, pwr == "on" || (presence?.isOnline == true) {
+            return "Playing \(game)"
+        }
+        if consoleReachable || (presence?.isOnline == true) {
+            return "Online"
+        }
+        return "Unavailable"
     }
 }
