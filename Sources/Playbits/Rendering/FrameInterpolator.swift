@@ -8,7 +8,11 @@ enum FrameInterpolatorSupport {
     static var isSupported: Bool {
         #if !targetEnvironment(simulator)
         if #available(macOS 15.4, iOS 26.0, *) {
+            #if compiler(>=6.2)
             return VTFrameRateConversionConfiguration.isSupported
+            #else
+            return VTFrameRateConversionConfiguration.processorSupported
+            #endif
         }
         #endif
         return false
