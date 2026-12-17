@@ -124,14 +124,16 @@ if [ "$BUILD_IOS" -eq 1 ]; then
     cmake --build "$IOS_SRC/opus/build-ios"
     cmake --install "$IOS_SRC/opus/build-ios"
 
-    # 2. libevent
+    # 2. libevent (disable EVENT__HAVE_PIPE2 so iOS 27 SDK doesn't link _pipe2)
     if [ ! -d "$IOS_SRC/libevent" ]; then
         git clone --depth 1 --branch release-2.1.12-stable https://github.com/libevent/libevent.git "$IOS_SRC/libevent"
     fi
+    rm -rf "$IOS_SRC/libevent/build-ios"
     cmake -S "$IOS_SRC/libevent" -B "$IOS_SRC/libevent/build-ios" -G Ninja \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
         -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
         -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+        -DEVENT__HAVE_PIPE2=OFF -DEVENT__HAVE_ACCEPT4=OFF \
         -DCMAKE_INSTALL_PREFIX="$IOS_INSTALL" -DEVENT__LIBRARY_TYPE=STATIC \
         -DEVENT__DISABLE_OPENSSL=ON -DEVENT__DISABLE_BENCHMARK=ON \
         -DEVENT__DISABLE_TESTS=ON -DEVENT__DISABLE_REGRESS=ON -DEVENT__DISABLE_SAMPLES=ON
