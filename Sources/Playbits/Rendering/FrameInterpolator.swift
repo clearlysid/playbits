@@ -6,7 +6,7 @@ import VideoToolbox
 
 enum FrameInterpolatorSupport {
     static var isSupported: Bool {
-        #if !targetEnvironment(simulator)
+        #if !targetEnvironment(simulator) && (os(macOS) || compiler(>=6.2))
         if #available(macOS 15.4, iOS 26.0, *) {
             #if compiler(>=6.2)
             return VTFrameRateConversionConfiguration.isSupported
@@ -19,7 +19,7 @@ enum FrameInterpolatorSupport {
     }
 }
 
-#if !targetEnvironment(simulator)
+#if !targetEnvironment(simulator) && (os(macOS) || compiler(>=6.2))
 /// Hardware-accelerated 2x optical-flow frame generator backed by VideoToolbox's `VTFrameProcessor`.
 /// Synthesizes an intermediate frame at t=0.5 between consecutive decoded CVPixelBuffers and paces
 /// output evenly (e.g. 60 fps -> 120 fps on ProMotion, 30 fps -> 60 fps).

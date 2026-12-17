@@ -57,7 +57,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
     var settings = MetalFilterSettings() {
         didSet {
-            #if !targetEnvironment(simulator)
+            #if !targetEnvironment(simulator) && (os(macOS) || compiler(>=6.2))
             if oldValue.frameGen && !settings.frameGen, #available(macOS 15.4, iOS 26.0, *) {
                 (frameInterpolator as? FrameInterpolator)?.reset()
             }
@@ -91,7 +91,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     }
 
     func enqueue(pixelBuffer: CVPixelBuffer) {
-        #if !targetEnvironment(simulator)
+        #if !targetEnvironment(simulator) && (os(macOS) || compiler(>=6.2))
         if settings.frameGen, #available(macOS 15.4, iOS 26.0, *), FrameInterpolatorSupport.isSupported {
             let interp: FrameInterpolator
             if let existing = frameInterpolator as? FrameInterpolator {
