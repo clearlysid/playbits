@@ -21,8 +21,18 @@ final class ControllerManager: ObservableObject {
     @Published private(set) var connectedControllerName: String? = nil
     @Published private(set) var isDualSenseConnected: Bool = false
     @Published private(set) var isUSBHapticsActive: Bool = false
+    @Published private(set) var detectedControllerLayout: ControllerLayout? = nil
+    @Published var layoutPreference: ControllerLayoutPreference = ControllerLayoutPreference.loadFromDefaults() {
+        didSet {
+            layoutPreference.saveToDefaults()
+        }
+    }
     @Published private(set) var cancelHoldProgress: Double = 0.0
     @Published private(set) var confirmHoldProgress: Double = 0.0
+
+    var activeControllerLayout: ControllerLayout {
+        layoutPreference.resolve(detected: detectedControllerLayout)
+    }
 
     var isStreaming = false {
         didSet {
@@ -66,6 +76,7 @@ final class ControllerManager: ObservableObject {
     var onGamepadState: ((GamepadState) -> Void)?
 
     private var activeController: GCController?
+    private var isSwitchingController = false
     private var pollTimer: DispatchSourceTimer?
 
     // CoreHaptics engines by locality (stereo handles + impulse triggers + default fallback)
@@ -139,6 +150,7 @@ final class ControllerManager: ObservableObject {
                     self?.connectedControllerName = nil
                     self?.isDualSenseConnected = false
                     self?.isUSBHapticsActive = false
+                    self?.detectedControllerLayout = nil
                 }
             }
         }
@@ -153,11 +165,13 @@ final class ControllerManager: ObservableObject {
         let name = controller.vendorName ?? "Game Controller"
         let isDualSense = controller.extendedGamepad is GCDualSenseGamepad
         let usbHaptics = hapticsRouter.isActive
+        let detectedLayout = ControllerLayout.detect(from: controller)
 
         DispatchQueue.main.async { [weak self] in
             self?.connectedControllerName = name
             self?.isDualSenseConnected = isDualSense
             self?.isUSBHapticsActive = usbHaptics
+            self?.detectedControllerLayout = detectedLayout
         }
 
         // When a DualSense is connected over USB on macOS, avoid creating CoreHaptics engines
@@ -579,6 +593,28 @@ final class ControllerManager: ObservableObject {
             ctrl.extendedGamepad.map { readState(from: $0, controller: ctrl) }
         }
 
+        // Smartly switch active controller (and auto-detected UI layout) when the user
+        // provides input on a different connected controller (e.g. DualSense vs Xbox).
+        if !isSwitchingController {
+            let allControllers = GCController.controllers()
+            if allControllers.count > 1 {
+                let activeHasInput = activeController?.extendedGamepad.map(hasActiveInput(_:)) ?? false
+                if !activeHasInput,
+                   let incoming = allControllers.first(where: { ctrl in
+                       ctrl !== activeController && (ctrl.extendedGamepad.map(hasActiveInput(_:)) ?? false)
+                   }) {
+                    isSwitchingController = true
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        if self.activeController !== incoming {
+                            self.attach(controller: incoming)
+                        }
+                        self.isSwitchingController = false
+                    }
+                }
+            }
+        }
+
         if isStreaming {
             resetCancelHoldIfNeeded()
             resetConfirmHoldIfNeeded()
@@ -608,7 +644,8 @@ final class ControllerManager: ObservableObject {
 
     private func handleConnectingHoldToCancel(state: GamepadState) {
         let now = ProcessInfo.processInfo.systemUptime
-        if state.b {
+        let cancelPressed = (activeControllerLayout == .nintendo) ? state.a : state.b
+        if cancelPressed {
             if bHoldStartTime == nil {
                 bHoldStartTime = now
                 bHoldTriggered = false
@@ -737,8 +774,32 @@ final class ControllerManager: ObservableObject {
         return sign * (abs(value) - stickDeadzone) / (1.0 - stickDeadzone)
     }
 
+    private func hasActiveInput(_ gp: GCExtendedGamepad) -> Bool {
+        if gp.buttonA.isPressed || gp.buttonB.isPressed || gp.buttonX.isPressed || gp.buttonY.isPressed
+            || gp.dpad.up.isPressed || gp.dpad.down.isPressed || gp.dpad.left.isPressed || gp.dpad.right.isPressed
+            || gp.leftShoulder.isPressed || gp.rightShoulder.isPressed
+            || gp.buttonMenu.isPressed || (gp.buttonOptions?.isPressed ?? false)
+            || (gp.buttonHome?.isPressed ?? false) {
+            return true
+        }
+        if gp.leftTrigger.value > 0.25 || gp.rightTrigger.value > 0.25 {
+            return true
+        }
+        if abs(gp.leftThumbstick.xAxis.value) > 0.35 || abs(gp.leftThumbstick.yAxis.value) > 0.35
+            || abs(gp.rightThumbstick.xAxis.value) > 0.35 || abs(gp.rightThumbstick.yAxis.value) > 0.35 {
+            return true
+        }
+        return false
+    }
+
     private func handleMenuNavigation(state: GamepadState) {
         let now = ProcessInfo.processInfo.systemUptime
+        let isNintendo = activeControllerLayout == .nintendo
+        let confirmPressed = isNintendo ? state.b : state.a
+        let prevConfirmPressed = isNintendo ? prevMenuState.b : prevMenuState.a
+        let cancelPressed = isNintendo ? state.a : state.b
+        let prevCancelPressed = isNintendo ? prevMenuState.a : prevMenuState.b
+
         let emit: (ControllerNavAction) -> Void = { [weak self] action in
             DispatchQueue.main.async {
                 self?.onNavAction?(action)
@@ -748,7 +809,7 @@ final class ControllerManager: ObservableObject {
         if state.dpadLeft && !prevMenuState.dpadLeft { emit(.left) }
         if state.dpadRight && !prevMenuState.dpadRight { emit(.right) }
         if requiresHoldToConfirm {
-            if state.a {
+            if confirmPressed {
                 if aHoldStartTime == nil {
                     aHoldStartTime = now
                     aHoldTriggered = false
@@ -770,9 +831,9 @@ final class ControllerManager: ObservableObject {
             }
         } else {
             resetConfirmHoldIfNeeded()
-            if state.a && !prevMenuState.a { emit(.confirm) }
+            if confirmPressed && !prevConfirmPressed { emit(.confirm) }
         }
-        if state.b && !prevMenuState.b { emit(.back) }
+        if cancelPressed && !prevCancelPressed { emit(.back) }
         if state.y && !prevMenuState.y { emit(.refresh) }
         if state.leftShoulder && !prevMenuState.leftShoulder { emit(.prevTab) }
         if state.rightShoulder && !prevMenuState.rightShoulder { emit(.nextTab) }

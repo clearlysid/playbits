@@ -34,6 +34,10 @@ struct ConsolePickerView: View {
         controllerManager.connectedControllerName != nil
     }
 
+    private var activeLayout: ControllerLayout {
+        controllerManager.activeControllerLayout
+    }
+
     private var isAnySheetPresented: Bool {
         appState.showAddConsoleSheet ||
         appState.showPairPlayStationSheet ||
@@ -595,10 +599,10 @@ struct ConsolePickerView: View {
                         holdToConnectLegendItem
                             .transition(.opacity)
                     } else {
-                        legendItem(badge: "A", label: "Select")
+                        legendItem(glyph: .confirm, label: "Select")
                             .transition(.opacity)
                     }
-                    legendItem(badge: "← →", label: "Navigate")
+                    legendItem(glyph: .dpadHorizontal, label: "Navigate")
                         .transition(.opacity)
                 }
             } else if isConnecting {
@@ -674,14 +678,10 @@ struct ConsolePickerView: View {
                     .frame(width: 24, height: 24)
                     .animation(.linear(duration: 0.04), value: progress)
 
-                Text("A")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(.black)
-                    .frame(width: 18, height: 18)
-                    .background(Circle().fill(.white.opacity(0.92)))
+                ControllerButtonBadge(glyph: .confirm, layout: activeLayout, size: 18)
             }
 
-            Text("Hold A to connect")
+            Text("Hold to connect")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white.opacity(0.85))
         }
@@ -707,14 +707,10 @@ struct ConsolePickerView: View {
                         .frame(width: 24, height: 24)
                         .animation(.linear(duration: 0.04), value: progress)
 
-                    Text("B")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.black)
-                        .frame(width: 18, height: 18)
-                        .background(Circle().fill(.white.opacity(0.92)))
+                    ControllerButtonBadge(glyph: .cancel, layout: activeLayout, size: 18)
                 }
 
-                Text("Hold B to cancel")
+                Text("Hold to cancel")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.white.opacity(0.85))
             }
@@ -723,14 +719,9 @@ struct ConsolePickerView: View {
         .buttonStyle(.plain)
     }
 
-    private func legendItem(badge: String, label: String) -> some View {
+    private func legendItem(glyph: ControllerLayout.ButtonGlyph, label: String) -> some View {
         HStack(spacing: 7) {
-            Text(badge)
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(.black)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2.5)
-                .background(Capsule().fill(.white.opacity(0.9)))
+            ControllerButtonBadge(glyph: glyph, layout: activeLayout, size: 20)
             Text(label)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white.opacity(0.75))

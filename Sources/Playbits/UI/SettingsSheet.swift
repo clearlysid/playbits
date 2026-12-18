@@ -2,7 +2,13 @@ import SwiftUI
 
 struct SettingsSheet: View {
     @ObservedObject var appState: AppState
+    @ObservedObject var controllerManager: ControllerManager
     @Environment(\.dismiss) private var dismiss
+
+    init(appState: AppState) {
+        self.appState = appState
+        self.controllerManager = appState.controllerManager
+    }
 
     enum Tab: String, CaseIterable, Identifiable {
         case features = "Features"
@@ -148,6 +154,8 @@ struct SettingsSheet: View {
                     isOn: $appState.showDebugOverlay
                 )
 
+                controllerLayoutRow
+
                 Divider()
                     .padding(.vertical, 2)
 
@@ -241,6 +249,65 @@ struct SettingsSheet: View {
                 )
             }
         }
+    }
+
+    private var controllerLayoutSubtitle: String {
+        if controllerManager.layoutPreference == .auto {
+            if let detected = controllerManager.detectedControllerLayout {
+                return "Auto · Detected \(detected.displayName) controller"
+            }
+            return "Auto · Matches your active Xbox, PlayStation, or Nintendo controller"
+        }
+        return "Always show \(controllerManager.layoutPreference.displayName) button prompts"
+    }
+
+    private var controllerLayoutRow: some View {
+        let activeLayout = controllerManager.activeControllerLayout
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Controller Button Prompts")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(controllerLayoutSubtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                HStack(spacing: 5) {
+                    ControllerButtonBadge(glyph: .south, layout: activeLayout, size: 18)
+                    ControllerButtonBadge(glyph: .east, layout: activeLayout, size: 18)
+                    ControllerButtonBadge(glyph: .west, layout: activeLayout, size: 18)
+                    ControllerButtonBadge(glyph: .north, layout: activeLayout, size: 18)
+                }
+            }
+
+            HStack(spacing: 6) {
+                ForEach(ControllerLayoutPreference.allCases) { option in
+                    let isSelected = controllerManager.layoutPreference == option
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            controllerManager.layoutPreference = option
+                        }
+                    } label: {
+                        Text(option.displayName)
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .foregroundStyle(isSelected ? .white : .secondary)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(isSelected ? Color.white.opacity(0.20) : Color.white.opacity(0.05))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.06)))
     }
 
     private func toggleRow(

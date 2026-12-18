@@ -3,10 +3,12 @@ import SwiftUI
 struct ActiveStreamView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var keyboardMouse: KeyboardMouseInputManager
+    @ObservedObject var controllerManager: ControllerManager
 
     init(appState: AppState) {
         self.appState = appState
         self.keyboardMouse = appState.keyboardMouseManager
+        self.controllerManager = appState.controllerManager
     }
 
     var body: some View {
@@ -213,7 +215,8 @@ struct ActiveStreamView: View {
                 range: 0.2...3.0
             )
 
-            Text("WASD Move · Mouse Aim · LMB/RMB RT/LT · Space/Shift A · C B · R X · F Y · Q/E LB/RB · Esc HUD")
+            let layout = controllerManager.activeControllerLayout
+            Text("WASD Move · Mouse Aim · LMB/RMB \(layout.rightTriggerLabel)/\(layout.leftTriggerLabel) · Space/Shift \(layout.label(for: .south)) · C \(layout.label(for: .east)) · R \(layout.label(for: .west)) · F \(layout.label(for: .north)) · Q/E \(layout.leftBumperLabel)/\(layout.rightBumperLabel) · Esc HUD")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.white.opacity(0.55))
                 .fixedSize(horizontal: false, vertical: true)
