@@ -42,8 +42,9 @@ struct PlaybitsApp: App {
 
     init() {
         #if os(macOS)
+        let hasSparkleKey = !(Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String ?? "").isEmpty
         updaterController = SPUStandardUpdaterController(
-            startingUpdater: Bundle.main.bundleURL.pathExtension == "app",
+            startingUpdater: Bundle.main.bundleURL.pathExtension == "app" && hasSparkleKey,
             updaterDelegate: nil,
             userDriverDelegate: nil
         )
@@ -107,6 +108,7 @@ private struct PlaybitsWindowView: View {
         }
         .animation(.easeInOut(duration: 0.45), value: appState.hasEnteredStream)
         #if os(macOS)
+        .background(WindowTitlebarConfigurator())
         .navigationTitle(appState.activeConsole?.name ?? "Playbits")
         .onAppear {
             appState.controllerManager.isWindowFocused = (controlActiveState == .key)
@@ -123,3 +125,78 @@ private struct PlaybitsWindowView: View {
         #endif
     }
 }
+
+#if os(macOS)
+/// Configures the macOS window with a transparent unified compact toolbar when windowed so
+/// traffic lights sit with the standard modern macOS corner inset (matching native apps like Rex),
+/// and detaches the toolbar in native fullscreen so no grey toolbar strip appears at the top.
+private struct WindowTitlebarConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        TitlebarConfigNSView()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let window = nsView.window {
+            Self.configure(window)
+        }
+    }
+
+    private final class TitlebarConfigNSView: NSView {
+        private var observers: [NSObjectProtocol] = []
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            clearObservers()
+            guard let window else { return }
+            WindowTitlebarConfigurator.configure(window)
+
+            let nc = NotificationCenter.default
+            observers.append(
+                nc.addObserver(forName: NSWindow.willEnterFullScreenNotification, object: window, queue: .main) { [weak window] _ in
+                    window?.toolbar = nil
+                }
+            )
+            observers.append(
+                nc.addObserver(forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main) { [weak window] _ in
+                    guard let window else { return }
+                    WindowTitlebarConfigurator.attachUnifiedToolbar(to: window)
+                }
+            )
+        }
+
+        private func clearObservers() {
+            let nc = NotificationCenter.default
+            for observer in observers {
+                nc.removeObserver(observer)
+            }
+            observers.removeAll()
+        }
+
+        deinit {
+            clearObservers()
+        }
+    }
+
+    static func configure(_ window: NSWindow) {
+        window.styleMask.insert(.fullSizeContentView)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        if window.styleMask.contains(.fullScreen) {
+            window.toolbar = nil
+        } else {
+            attachUnifiedToolbar(to: window)
+        }
+    }
+
+    static func attachUnifiedToolbar(to window: NSWindow) {
+        if window.toolbar == nil {
+            let toolbar = NSToolbar(identifier: "PlaybitsUnifiedToolbar")
+            toolbar.showsBaselineSeparator = false
+            window.toolbar = toolbar
+        } else {
+            window.toolbar?.showsBaselineSeparator = false
+        }
+        window.toolbarStyle = .unifiedCompact
+    }
+}
+#endif
