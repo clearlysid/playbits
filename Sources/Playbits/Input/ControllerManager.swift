@@ -36,7 +36,6 @@ final class ControllerManager: ObservableObject {
 
     var isStreaming = false {
         didSet {
-            keyboardMouse?.isStreaming = isStreaming
             updateMotionSensorActiveState()
             if isStreaming {
                 if hapticsRouter.isActive {
@@ -57,7 +56,6 @@ final class ControllerManager: ObservableObject {
     }
     var isWindowFocused = true {
         didSet {
-            keyboardMouse?.isWindowFocused = isWindowFocused
             updateMotionSensorActiveState()
             if !isWindowFocused {
                 resetCancelHoldIfNeeded()
@@ -70,7 +68,6 @@ final class ControllerManager: ObservableObject {
             }
         }
     }
-    var keyboardMouse: KeyboardMouseInputManager?
     var onNavAction: ((ControllerNavAction) -> Void)?
     var onCancelHoldCompleted: (() -> Void)?
     var onGamepadState: ((GamepadState) -> Void)?
@@ -618,14 +615,7 @@ final class ControllerManager: ObservableObject {
         if isStreaming {
             resetCancelHoldIfNeeded()
             resetConfirmHoldIfNeeded()
-            let kmState = keyboardMouse?.sampleState() ?? .neutral
-            let merged: GamepadState
-            if let controllerState {
-                merged = GamepadState.merged(controllerState, kmState)
-            } else {
-                merged = kmState
-            }
-            onGamepadState?(merged)
+            onGamepadState?(controllerState ?? .neutral)
         } else if isConnecting {
             resetConfirmHoldIfNeeded()
             if let controllerState {

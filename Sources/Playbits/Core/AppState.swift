@@ -44,7 +44,6 @@ final class AppState: ObservableObject {
     @Published var selectedGFNAccountId: String? = nil
 
     let controllerManager = ControllerManager()
-    let keyboardMouseManager = KeyboardMouseInputManager()
 
     // Extensible registry of console streaming backends (100% standalone, no local server)
     private let xboxSource = XboxStreamSource()
@@ -59,21 +58,6 @@ final class AppState: ObservableObject {
     init() {
         syncAccountState()
         loadCachedConsoles()
-        controllerManager.keyboardMouse = keyboardMouseManager
-        keyboardMouseManager.onEscapePressed = { [weak self] in
-            Task { @MainActor in
-                guard let self, self.activeConsole != nil else { return }
-                if self.hasEnteredStream {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        self.showStreamHUD.toggle()
-                    }
-                } else {
-                    withAnimation(.spring(response: 0.48, dampingFraction: 0.86)) {
-                        self.disconnect()
-                    }
-                }
-            }
-        }
         controllerManager.onNavAction = { [weak self] action in
             self?.handleNavAction(action)
         }
@@ -398,7 +382,6 @@ final class AppState: ObservableObject {
     }
 
     func disconnect() {
-        keyboardMouseManager.releaseMouseCapture()
         controllerManager.resetDualSenseEffects()
         activeSession?.stop()
         activeSession = nil
