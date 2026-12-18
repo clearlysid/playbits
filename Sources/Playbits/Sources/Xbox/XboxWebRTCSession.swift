@@ -132,7 +132,7 @@ final class XboxWebRTCSession: NSObject, StreamSession {
         resolveICEConnectWaiter(throwing: CancellationError())
 
         let pathToDelete = takeSessionPath()
-        teardownLocalPeerAndLoops()
+        teardownLocalPeerAndLoops(wait: false)
         if let pathToDelete {
             let client = signaling
             Task {
@@ -295,7 +295,7 @@ final class XboxWebRTCSession: NSObject, StreamSession {
         }
     }
 
-    private func teardownLocalPeerAndLoops() {
+    private func teardownLocalPeerAndLoops(wait: Bool = true) {
         keepaliveTask?.cancel()
         keepaliveTask = nil
         statsTask?.cancel()
@@ -303,23 +303,46 @@ final class XboxWebRTCSession: NSObject, StreamSession {
         inputTimer?.cancel()
         inputTimer = nil
 
-        workQueue.sync {
+        let detachBlock: () -> Void = {
             self.peerGeneration &+= 1
-            self.remoteVideoTrack?.remove(self)
+            let oldVideoTrack = self.remoteVideoTrack
+            let oldChannels = [
+                self.controlChannel,
+                self.inputChannel,
+                self.messageChannel,
+                self.chatChannel,
+            ].compactMap { $0 }
+            let oldPeerConnection = self.peerConnection
+
             self.remoteVideoTrack = nil
-            self.controlChannel?.close()
             self.controlChannel = nil
-            self.inputChannel?.close()
             self.inputChannel = nil
-            self.messageChannel?.close()
             self.messageChannel = nil
-            self.chatChannel?.close()
             self.chatChannel = nil
-            self.peerConnection?.close()
             self.peerConnection = nil
             self.localCandidates.removeAll()
             self.hasAuthorized = false
             self.lastSentGamepadState = .neutral
+
+            // Close WebRTC objects off workQueue and off the main thread so a slow/blocked
+            // RTCPeerConnection.close() can never stall workQueue or beachball the UI.
+            if oldVideoTrack != nil || !oldChannels.isEmpty || oldPeerConnection != nil {
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    if let self {
+                        oldVideoTrack?.remove(self)
+                    }
+                    for ch in oldChannels {
+                        ch.close()
+                    }
+                    oldPeerConnection?.close()
+                }
+            }
+        }
+
+        if wait && !Thread.isMainThread {
+            workQueue.sync(execute: detachBlock)
+        } else {
+            workQueue.async(execute: detachBlock)
         }
     }
 
