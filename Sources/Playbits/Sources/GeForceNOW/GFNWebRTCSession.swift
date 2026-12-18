@@ -16,6 +16,9 @@ final class GFNWebRTCSession: NSObject, StreamSession {
     var onStateChange: ((StreamConnectionState) -> Void)?
     var onStatsUpdate: ((StreamStats) -> Void)?
     var onRumble: ((RumbleEvent) -> Void)?
+    var onTriggerEffects: ((TriggerEffectCommand) -> Void)?
+    var onLEDColor: ((ControllerLEDColor) -> Void)?
+    var onHapticAudio: ((HapticAudioFrame) -> Void)?
 
     private let workQueue = DispatchQueue(label: "com.playbits.gfn.session", qos: .userInteractive)
     private let inputEncoder = GFNInputEncoder()

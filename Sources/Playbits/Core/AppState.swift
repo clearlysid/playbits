@@ -274,6 +274,15 @@ final class AppState: ObservableObject {
         session.onRumble = { [weak self] rumble in
             self?.controllerManager.playRumble(rumble)
         }
+        session.onTriggerEffects = { [weak self] command in
+            self?.controllerManager.applyTriggerEffects(command)
+        }
+        session.onLEDColor = { [weak self] color in
+            self?.controllerManager.setLEDColor(color)
+        }
+        session.onHapticAudio = { [weak self] frame in
+            self?.controllerManager.playHapticAudio(frame)
+        }
 
         activeSession = session
         controllerManager.isStreaming = false
@@ -390,6 +399,7 @@ final class AppState: ObservableObject {
 
     func disconnect() {
         keyboardMouseManager.releaseMouseCapture()
+        controllerManager.resetDualSenseEffects()
         activeSession?.stop()
         activeSession = nil
         activeConsole = nil
