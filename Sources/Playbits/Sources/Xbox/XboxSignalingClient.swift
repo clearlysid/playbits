@@ -22,6 +22,12 @@ struct XboxErrorDetailsDTO: Decodable {
     let message: String?
 }
 
+struct XboxAPIErrorResponseDTO: Decodable {
+    let code: String?
+    let statusCode: Int?
+    let message: String?
+}
+
 struct XboxStateResponseDTO: Decodable {
     let state: String
     let errorDetails: XboxErrorDetailsDTO?
@@ -43,17 +49,88 @@ struct XboxRemoteICECandidate: Decodable {
 
 enum XboxSignalingError: LocalizedError {
     case invalidURL
+    case apiError(status: Int, code: String?, message: String?, endpoint: String)
     case httpError(Int, String)
+    case provisioningFailed(code: String?, message: String?)
     case decodingError(String)
     case timeout(String)
 
+    var errorCode: String? {
+        switch self {
+        case .apiError(_, let code, _, _): return code
+        case .provisioningFailed(let code, _): return code
+        default: return nil
+        }
+    }
+
+    var isSessionInUnexpectedState: Bool {
+        errorCode?.caseInsensitiveCompare("SessionInUnexpectedState") == .orderedSame
+    }
+
     var errorDescription: String? {
         switch self {
-        case .invalidURL: return "Invalid Xbox signaling URL"
-        case .httpError(let code, let body): return "Xbox API HTTP \(code): \(body)"
-        case .decodingError(let msg): return "Xbox API decode error: \(msg)"
-        case .timeout(let step): return "Timed out waiting for \(step)"
+        case .invalidURL:
+            return "Invalid Xbox signaling URL."
+        case .apiError(let status, let code, let message, _):
+            return Self.friendlyMessage(status: status, code: code, message: message)
+        case .provisioningFailed(let code, let message):
+            return Self.friendlyMessage(status: nil, code: code, message: message)
+        case .httpError(let code, _):
+            return Self.friendlyMessage(status: code, code: nil, message: nil)
+        case .decodingError(let msg):
+            return "Unexpected response from Xbox (\(msg))."
+        case .timeout(let step):
+            return "Timed out waiting for \(step)."
         }
+    }
+
+    static func friendlyMessage(status: Int?, code: String?, message: String?) -> String {
+        let normalizedCode = (code ?? "").lowercased()
+        switch normalizedCode {
+        case "sessioninunexpectedstate":
+            return "The console couldn't start Remote Play right now — it may be busy with an active session or still closing a previous one. Try again in a moment."
+        case "consoleinuse", "consolebusy", "activesessionexists", "alreadyconnected":
+            return "This Xbox is currently busy with an active session. End the other session or try again in a moment."
+        case "consoleoffline", "consolenotfound", "consoleunreachable", "servernotfound", "devicenotfound":
+            return "Your Xbox appears to be offline or unreachable. Make sure it's awake or in Sleep mode with Remote Play enabled."
+        case "streamingnotenabled", "remoteplaydisabled", "consolestreamingdisabled":
+            return "Remote Play isn't enabled on this Xbox. Enable it in Settings → Devices & connections → Remote features."
+        case "usernotsignedin", "notsignedin", "unauthorized", "forbidden", "tokenexpired":
+            return "Xbox authentication failed or expired. Try signing in again."
+        case "sessionnotfound", "sessionexpired", "sessionterminated":
+            return "The Remote Play session ended on the console. Try connecting again."
+        case "waitingforresources", "serviceunavailable", "toomanyrequests":
+            return "Xbox Remote Play is temporarily busy. Try again in a moment."
+        default:
+            break
+        }
+
+        if let status {
+            switch status {
+            case 401, 403:
+                return "Xbox authentication failed or expired. Try signing in again."
+            case 404:
+                return "The Remote Play session is no longer active on the console. Try connecting again."
+            case 503, 504:
+                return "Xbox Remote Play services are temporarily unavailable. Try again in a moment."
+            default:
+                break
+            }
+        }
+
+        if let message = message?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !message.isEmpty,
+           !message.hasPrefix("{") {
+            return message
+        }
+
+        if let code, !code.isEmpty {
+            return "Xbox Remote Play failed (\(code)). Try again in a moment."
+        }
+        if let status {
+            return "Xbox connection error (HTTP \(status))."
+        }
+        return "Unable to connect to Xbox Remote Play."
     }
 }
 
@@ -232,6 +309,11 @@ final class XboxSignalingClient: @unchecked Sendable {
         _ = try await request(method: "POST", path: path, body: Data())
     }
 
+    func deleteSession(sessionPath: String) async {
+        let path = normalizedPath(sessionPath)
+        _ = try? await rawRequest(method: "DELETE", path: path)
+    }
+
     private func normalizedPath(_ path: String) -> String {
         path.hasPrefix("/") ? path : "/" + path
     }
@@ -243,6 +325,15 @@ final class XboxSignalingClient: @unchecked Sendable {
             return try await request(method: method, path: path, body: body, allowRetry: false)
         }
         guard (200...299).contains(status) else {
+            if let apiErr = try? JSONDecoder().decode(XboxAPIErrorResponseDTO.self, from: data),
+               apiErr.code != nil || apiErr.message != nil {
+                throw XboxSignalingError.apiError(
+                    status: apiErr.statusCode ?? status,
+                    code: apiErr.code,
+                    message: apiErr.message,
+                    endpoint: "\(method) \(path)"
+                )
+            }
             let text = String(data: data, encoding: .utf8) ?? ""
             throw XboxSignalingError.httpError(status, "[\(method) \(path)] \(text)")
         }

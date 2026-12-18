@@ -52,10 +52,20 @@ struct ActiveStreamView: View {
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
-                        Button("Back to Consoles") {
-                            appState.disconnect()
+                            .frame(maxWidth: 320)
+                        HStack(spacing: 12) {
+                            if appState.activeConsole != nil {
+                                Button("Reconnect") {
+                                    appState.reconnectActiveSession()
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                            Button("Back to Consoles") {
+                                appState.disconnect()
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.white)
                         }
-                        .buttonStyle(.borderedProminent)
                     }
                     .padding(28)
                     .background(RoundedRectangle(cornerRadius: 18).fill(.black.opacity(0.85)))

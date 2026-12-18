@@ -379,6 +379,15 @@ final class AppState: ObservableObject {
         activeSession?.submitLoginPIN(trimmed)
     }
 
+    func reconnectActiveSession() {
+        if let session = activeSession, session.supportsInPlaceReconnect {
+            connectionState = .connecting("Reconnecting…")
+            session.reconnect()
+        } else if let console = activeConsole {
+            connect(to: console)
+        }
+    }
+
     func disconnect() {
         keyboardMouseManager.releaseMouseCapture()
         activeSession?.stop()

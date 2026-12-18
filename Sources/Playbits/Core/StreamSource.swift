@@ -172,14 +172,18 @@ public protocol StreamSession: AnyObject {
     var onStateChange: ((StreamConnectionState) -> Void)? { get set }
     var onStatsUpdate: ((StreamStats) -> Void)? { get set }
     var onRumble: ((RumbleEvent) -> Void)? { get set }
+    var supportsInPlaceReconnect: Bool { get }
 
     func start()
     func stop()
+    func reconnect()
     func updateGamepadState(_ state: GamepadState)
     func submitLoginPIN(_ pin: String)
 }
 
 public extension StreamSession {
+    var supportsInPlaceReconnect: Bool { false }
+    func reconnect() {}
     func submitLoginPIN(_ pin: String) {}
 }
 

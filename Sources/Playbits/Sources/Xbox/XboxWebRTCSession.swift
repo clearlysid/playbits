@@ -3,6 +3,7 @@ import AVFoundation
 #endif
 import CoreVideo
 import Foundation
+import Network
 import WebRTC
 
 /// Native WebRTC session for Xbox Remote Play (xHome).
@@ -44,15 +45,30 @@ final class XboxWebRTCSession: NSObject, StreamSession {
     private var localCandidates: [RTCIceCandidate] = []
     private var sessionPath: String?
     private var connectTask: Task<Void, Never>?
+    private var disconnectGraceTask: Task<Void, Never>?
     private var keepaliveTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
     private var inputTimer: DispatchSourceTimer?
+
+    private var pathMonitor: NWPathMonitor?
+    private let pathQueue = DispatchQueue(label: "com.playbits.xbox.netpath")
+    private let stateLock = NSLock()
+    private var isNetworkSatisfied = true
+    private var lastNetworkSignature: String?
+    private var networkWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private var iceConnectWaiter: CheckedContinuation<Void, Error>?
+
+    private var hasEverConnected = false
+    private var isReconnecting = false
+    private var peerGeneration = 0
 
     private var inputSequence: UInt32 = 0
     private var latestGamepadState = GamepadState.neutral
     private var lastSentGamepadState = GamepadState.neutral
     private var hasAuthorized = false
     private var isStopped = false
+
+    var supportsInPlaceReconnect: Bool { true }
 
     private var frameCounter = 0
     private var lastFpsSample = CACurrentMediaTime()
@@ -67,72 +83,439 @@ final class XboxWebRTCSession: NSObject, StreamSession {
 
     func start() {
         isStopped = false
+        hasEverConnected = false
+        isReconnecting = false
         guard !signaling.accountId.isEmpty, signaling.auth.account(forAccountId: signaling.accountId) != nil else {
             emitState(.failed("Sign in to the Xbox account that owns \(console.name)"))
             return
         }
+        startNetworkMonitor()
         emitState(.connecting("Requesting Xbox session…"))
 
         connectTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let startResponse = try await self.signaling.startHomeSession(serverId: self.serverId)
-                self.sessionPath = startResponse.sessionPath
-                self.emitState(.connecting("Waking console & provisioning…"))
-
-                var sentMSAL = false
-                for _ in 0..<60 {
-                    try Task.checkCancellation()
-                    let stateDTO = try await self.signaling.fetchSessionState(sessionPath: startResponse.sessionPath)
-                    let state = stateDTO.state
-                    if state == "ReadyToConnect" && !sentMSAL {
-                        sentMSAL = true
-                        self.emitState(.connecting("Authenticating with console…"))
-                        let msalToken = try await self.signaling.fetchMSALToken()
-                        try await self.signaling.sendMSALConnect(sessionPath: startResponse.sessionPath, userToken: msalToken)
-                    } else if state == "Provisioned" {
-                        break
-                    } else if state == "Failed" {
-                        let code = stateDTO.errorDetails?.code ?? "Unknown"
-                        let msg = stateDTO.errorDetails?.message ?? "Console provisioning failed"
-                        throw XboxSignalingError.httpError(500, "Provisioning failed (\(code)): \(msg)")
-                    }
-                    try await Task.sleep(nanoseconds: 500_000_000)
-                }
-
-                self.emitState(.connecting("Negotiating WebRTC…"))
-                try await self.setupPeerConnectionAndNegotiate(sessionPath: startResponse.sessionPath)
-                self.startKeepaliveLoop(sessionPath: startResponse.sessionPath)
-                self.startStatsLoop()
+                try await self.establishSession(isReconnect: false, allowUnexpectedStateRetry: true)
             } catch is CancellationError {
                 // Normal cancellation on stop()
             } catch {
-                self.emitState(.failed(error.localizedDescription))
+                await self.teardownSession(deleteRemoteSession: true)
+                if !self.isStopped {
+                    self.emitState(.failed(error.localizedDescription))
+                }
             }
         }
     }
 
+    func reconnect() {
+        guard !signaling.accountId.isEmpty, signaling.auth.account(forAccountId: signaling.accountId) != nil else {
+            emitState(.failed("Sign in to the Xbox account that owns \(console.name)"))
+            return
+        }
+        isStopped = false
+        startNetworkMonitor()
+        triggerReconnect(forceRestart: true)
+    }
+
     func stop() {
         isStopped = true
+        isReconnecting = false
         connectTask?.cancel()
-        keepaliveTask?.cancel()
-        statsTask?.cancel()
-        inputTimer?.cancel()
-        inputTimer = nil
+        connectTask = nil
+        disconnectGraceTask?.cancel()
+        disconnectGraceTask = nil
+        stopNetworkMonitor()
+        failAllNetworkWaiters(CancellationError())
+        resolveICEConnectWaiter(throwing: CancellationError())
 
-        workQueue.async { [weak self] in
-            guard let self else { return }
-            self.remoteVideoTrack?.remove(self)
-            self.remoteVideoTrack = nil
-            self.controlChannel?.close()
-            self.inputChannel?.close()
-            self.messageChannel?.close()
-            self.chatChannel?.close()
-            self.peerConnection?.close()
-            self.peerConnection = nil
+        let pathToDelete = takeSessionPath()
+        teardownLocalPeerAndLoops()
+        if let pathToDelete {
+            let client = signaling
+            Task {
+                await client.deleteSession(sessionPath: pathToDelete)
+            }
         }
 
         emitState(.idle)
+    }
+
+    // MARK: - Session Establishment & Recovery
+
+    private func establishSession(isReconnect: Bool, allowUnexpectedStateRetry: Bool) async throws {
+        try Task.checkCancellation()
+
+        if !isReconnect {
+            emitState(.connecting("Requesting Xbox session…"))
+        }
+
+        let startResponse = try await signaling.startHomeSession(serverId: serverId)
+        setSessionPath(startResponse.sessionPath)
+
+        if !isReconnect {
+            emitState(.connecting("Waking console & provisioning…"))
+        }
+
+        var sentMSAL = false
+        var isProvisioned = false
+        for _ in 0..<60 {
+            try Task.checkCancellation()
+            let stateDTO = try await signaling.fetchSessionState(sessionPath: startResponse.sessionPath)
+            let state = stateDTO.state
+            if state == "ReadyToConnect" && !sentMSAL {
+                sentMSAL = true
+                if !isReconnect {
+                    emitState(.connecting("Authenticating with console…"))
+                }
+                let msalToken = try await signaling.fetchMSALToken()
+                try await signaling.sendMSALConnect(sessionPath: startResponse.sessionPath, userToken: msalToken)
+            } else if state == "Provisioned" {
+                isProvisioned = true
+                break
+            } else if state == "Failed" || state == "Stopped" || state == "Terminated" {
+                let code = stateDTO.errorDetails?.code ?? (state == "Failed" ? "ProvisioningFailed" : "SessionTerminated")
+                let msg = stateDTO.errorDetails?.message
+                throw XboxSignalingError.provisioningFailed(code: code, message: msg)
+            }
+            try await Task.sleep(nanoseconds: 500_000_000)
+        }
+
+        guard isProvisioned else {
+            throw XboxSignalingError.timeout("console provisioning (the console may be busy with another session)")
+        }
+
+        if !isReconnect {
+            emitState(.connecting("Negotiating WebRTC…"))
+        }
+
+        do {
+            try await setupPeerConnectionAndNegotiate(sessionPath: startResponse.sessionPath)
+        } catch let sigError as XboxSignalingError where sigError.isSessionInUnexpectedState {
+            // Check if the session transitioned to Failed with a more specific reason
+            if let stateDTO = try? await signaling.fetchSessionState(sessionPath: startResponse.sessionPath),
+               stateDTO.state == "Failed",
+               let code = stateDTO.errorDetails?.code, !code.isEmpty {
+                await teardownSession(deleteRemoteSession: true)
+                throw XboxSignalingError.provisioningFailed(code: code, message: stateDTO.errorDetails?.message)
+            }
+
+            if allowUnexpectedStateRetry {
+                await teardownSession(deleteRemoteSession: true)
+                emitState(.connecting(isReconnect ? "Reconnecting…" : "Console busy — retrying…"))
+                try await Task.sleep(nanoseconds: 1_500_000_000)
+                try await establishSession(isReconnect: isReconnect, allowUnexpectedStateRetry: false)
+                return
+            }
+            throw sigError
+        }
+
+        startKeepaliveLoop(sessionPath: startResponse.sessionPath)
+        startStatsLoop()
+    }
+
+    private func triggerReconnect(forceRestart: Bool = false) {
+        stateLock.lock()
+        if isStopped {
+            stateLock.unlock()
+            return
+        }
+        if isReconnecting && !forceRestart {
+            stateLock.unlock()
+            return
+        }
+        isReconnecting = true
+        stateLock.unlock()
+
+        disconnectGraceTask?.cancel()
+        disconnectGraceTask = nil
+        connectTask?.cancel()
+
+        connectTask = Task { [weak self] in
+            guard let self else { return }
+            let maxAttempts = 3
+            let retryDelaysNs: [UInt64] = [1_500_000_000, 3_000_000_000, 5_000_000_000]
+
+            for attempt in 1...maxAttempts {
+                if Task.isCancelled || self.isStopped { return }
+
+                await self.teardownSession(deleteRemoteSession: true)
+
+                if !self.currentNetworkSatisfied() {
+                    self.emitState(.connecting("Waiting for network…"))
+                    do {
+                        try await self.waitForNetworkSatisfied(timeoutSeconds: 45)
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        self.setReconnecting(false)
+                        if !self.isStopped {
+                            self.emitState(.failed("No internet connection. Reconnect when your network is back."))
+                        }
+                        return
+                    }
+                }
+
+                if Task.isCancelled || self.isStopped { return }
+
+                let label = attempt == 1 ? "Reconnecting…" : "Reconnecting (\(attempt)/\(maxAttempts))…"
+                self.emitState(.connecting(label))
+
+                do {
+                    try await self.establishSession(isReconnect: true, allowUnexpectedStateRetry: false)
+                    try await self.waitForICEConnected(timeoutSeconds: 12)
+                    self.setReconnecting(false)
+                    return
+                } catch is CancellationError {
+                    return
+                } catch {
+                    if attempt < maxAttempts {
+                        let delay = retryDelaysNs[min(attempt - 1, retryDelaysNs.count - 1)]
+                        try? await Task.sleep(nanoseconds: delay)
+                    } else {
+                        await self.teardownSession(deleteRemoteSession: true)
+                        self.setReconnecting(false)
+                        if !self.isStopped {
+                            self.emitState(.failed("Connection lost — network changed or interrupted."))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func teardownSession(deleteRemoteSession: Bool) async {
+        resolveICEConnectWaiter(throwing: CancellationError())
+        let pathToDelete = takeSessionPath()
+        teardownLocalPeerAndLoops()
+        if deleteRemoteSession, let pathToDelete, currentNetworkSatisfied() {
+            await signaling.deleteSession(sessionPath: pathToDelete)
+        }
+    }
+
+    private func teardownLocalPeerAndLoops() {
+        keepaliveTask?.cancel()
+        keepaliveTask = nil
+        statsTask?.cancel()
+        statsTask = nil
+        inputTimer?.cancel()
+        inputTimer = nil
+
+        workQueue.sync {
+            self.peerGeneration &+= 1
+            self.remoteVideoTrack?.remove(self)
+            self.remoteVideoTrack = nil
+            self.controlChannel?.close()
+            self.controlChannel = nil
+            self.inputChannel?.close()
+            self.inputChannel = nil
+            self.messageChannel?.close()
+            self.messageChannel = nil
+            self.chatChannel?.close()
+            self.chatChannel = nil
+            self.peerConnection?.close()
+            self.peerConnection = nil
+            self.localCandidates.removeAll()
+            self.hasAuthorized = false
+            self.lastSentGamepadState = .neutral
+        }
+    }
+
+    private func setSessionPath(_ path: String?) {
+        stateLock.lock()
+        sessionPath = path
+        stateLock.unlock()
+    }
+
+    private func takeSessionPath() -> String? {
+        stateLock.lock()
+        let path = sessionPath
+        sessionPath = nil
+        stateLock.unlock()
+        return path
+    }
+
+    private func setReconnecting(_ value: Bool) {
+        stateLock.lock()
+        isReconnecting = value
+        stateLock.unlock()
+    }
+
+    private func currentReconnecting() -> Bool {
+        stateLock.lock()
+        let val = isReconnecting
+        stateLock.unlock()
+        return val
+    }
+
+    private func currentNetworkSatisfied() -> Bool {
+        stateLock.lock()
+        let val = isNetworkSatisfied
+        stateLock.unlock()
+        return val
+    }
+
+    // MARK: - Network Path Monitoring
+
+    private func startNetworkMonitor() {
+        stopNetworkMonitor()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            self?.handleNetworkPathUpdate(path)
+        }
+        monitor.start(queue: pathQueue)
+        pathMonitor = monitor
+    }
+
+    private func stopNetworkMonitor() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    private func handleNetworkPathUpdate(_ path: NWPath) {
+        let satisfied = (path.status == .satisfied)
+        let signature = path.availableInterfaces
+            .map { "\($0.name):\($0.type)" }
+            .sorted()
+            .joined(separator: ",")
+
+        stateLock.lock()
+        let wasOffline = !isNetworkSatisfied
+        let previousSignature = lastNetworkSignature
+        isNetworkSatisfied = satisfied
+        if satisfied {
+            lastNetworkSignature = signature
+        }
+        let waiters = satisfied ? Array(networkWaiters.values) : []
+        if satisfied {
+            networkWaiters.removeAll()
+        }
+        let reconnecting = isReconnecting
+        let connectedBefore = hasEverConnected
+        let stopped = isStopped
+        stateLock.unlock()
+
+        for waiter in waiters {
+            waiter.resume()
+        }
+
+        guard connectedBefore, !stopped else { return }
+
+        if !satisfied {
+            if !reconnecting {
+                emitState(.connecting("Waiting for network…"))
+            }
+            return
+        }
+
+        let interfaceChanged = (previousSignature != nil && previousSignature != signature)
+        if (wasOffline || interfaceChanged) && !reconnecting {
+            scheduleDisconnectGraceReconnect(delayNanoseconds: wasOffline ? 500_000_000 : 1_500_000_000, requireUnhealthyICE: !wasOffline)
+        }
+    }
+
+    private func waitForNetworkSatisfied(timeoutSeconds: UInt64) async throws {
+        if currentNetworkSatisfied() { return }
+        let waiterId = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                stateLock.lock()
+                if isNetworkSatisfied {
+                    stateLock.unlock()
+                    cont.resume()
+                    return
+                }
+                if isStopped {
+                    stateLock.unlock()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                networkWaiters[waiterId] = cont
+                stateLock.unlock()
+
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
+                    self?.timeoutNetworkWaiter(id: waiterId)
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.cancelNetworkWaiter(id: waiterId)
+        }
+    }
+
+    private func timeoutNetworkWaiter(id: UUID) {
+        stateLock.lock()
+        let cont = networkWaiters.removeValue(forKey: id)
+        stateLock.unlock()
+        cont?.resume(throwing: XboxSignalingError.timeout("network connectivity"))
+    }
+
+    private func cancelNetworkWaiter(id: UUID) {
+        stateLock.lock()
+        let cont = networkWaiters.removeValue(forKey: id)
+        stateLock.unlock()
+        cont?.resume(throwing: CancellationError())
+    }
+
+    private func failAllNetworkWaiters(_ error: Error) {
+        stateLock.lock()
+        let waiters = Array(networkWaiters.values)
+        networkWaiters.removeAll()
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(throwing: error)
+        }
+    }
+
+    private func waitForICEConnected(timeoutSeconds: UInt64) async throws {
+        let alreadyConnected: Bool = workQueue.sync {
+            guard let state = peerConnection?.iceConnectionState else { return false }
+            return state == .connected || state == .completed
+        }
+        if alreadyConnected { return }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                stateLock.lock()
+                iceConnectWaiter?.resume(throwing: CancellationError())
+                iceConnectWaiter = cont
+                stateLock.unlock()
+
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
+                    self?.resolveICEConnectWaiter(throwing: XboxSignalingError.timeout("WebRTC connection"))
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.resolveICEConnectWaiter(throwing: CancellationError())
+        }
+    }
+
+    private func resolveICEConnectWaiter(throwing error: Error? = nil) {
+        stateLock.lock()
+        let cont = iceConnectWaiter
+        iceConnectWaiter = nil
+        stateLock.unlock()
+        if let error {
+            cont?.resume(throwing: error)
+        } else {
+            cont?.resume()
+        }
+    }
+
+    private func scheduleDisconnectGraceReconnect(delayNanoseconds: UInt64, requireUnhealthyICE: Bool) {
+        disconnectGraceTask?.cancel()
+        disconnectGraceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
+            guard let self, !Task.isCancelled, !self.isStopped, !self.currentReconnecting() else { return }
+            if requireUnhealthyICE {
+                let isHealthy: Bool = self.workQueue.sync {
+                    guard let state = self.peerConnection?.iceConnectionState else { return false }
+                    return state == .connected || state == .completed
+                }
+                if isHealthy { return }
+            }
+            self.triggerReconnect()
+        }
     }
 
     func updateGamepadState(_ state: GamepadState) {
@@ -164,7 +547,10 @@ final class XboxWebRTCSession: NSObject, StreamSession {
         guard let pc = Self.factory.peerConnection(with: config, constraints: constraints, delegate: self) else {
             throw XboxSignalingError.httpError(500, "Failed to create RTCPeerConnection")
         }
-        self.peerConnection = pc
+        workQueue.sync {
+            self.peerConnection = pc
+            self.localCandidates.removeAll()
+        }
 
         // Audio & Video transceivers (matches Xbox xHome SDP order: audio mid=0, video mid=1)
         let audioInit = RTCRtpTransceiverInit()
@@ -485,13 +871,55 @@ extension XboxWebRTCSession: RTCPeerConnectionDelegate {
     func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) {}
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
+        let isCurrentPeer: Bool = workQueue.sync {
+            peerConnection === self.peerConnection
+        }
+        guard isCurrentPeer, !isStopped else { return }
+
         switch newState {
         case .connected, .completed:
+            disconnectGraceTask?.cancel()
+            disconnectGraceTask = nil
+            stateLock.lock()
+            hasEverConnected = true
+            isReconnecting = false
+            stateLock.unlock()
+            resolveICEConnectWaiter()
             emitState(.connected)
-        case .failed:
-            emitState(.failed("ICE connection failed"))
+
         case .disconnected:
-            emitState(.connecting("Reconnecting…"))
+            if currentReconnecting() { return }
+            if currentNetworkSatisfied() {
+                emitState(.connecting("Connection interrupted…"))
+                scheduleDisconnectGraceReconnect(delayNanoseconds: 2_500_000_000, requireUnhealthyICE: true)
+            } else {
+                emitState(.connecting("Waiting for network…"))
+                triggerReconnect()
+            }
+
+        case .failed:
+            disconnectGraceTask?.cancel()
+            disconnectGraceTask = nil
+            if currentReconnecting() {
+                resolveICEConnectWaiter(throwing: XboxSignalingError.httpError(500, "ICE connection failed"))
+                return
+            }
+            stateLock.lock()
+            let connectedBefore = hasEverConnected
+            stateLock.unlock()
+
+            if connectedBefore {
+                triggerReconnect()
+            } else {
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.teardownSession(deleteRemoteSession: true)
+                    if !self.isStopped {
+                        self.emitState(.failed("Couldn't establish a video connection with your Xbox. Check your network and try again."))
+                    }
+                }
+            }
+
         default:
             break
         }
@@ -501,7 +929,8 @@ extension XboxWebRTCSession: RTCPeerConnectionDelegate {
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
         workQueue.async { [weak self] in
-            self?.localCandidates.append(candidate)
+            guard let self, peerConnection === self.peerConnection else { return }
+            self.localCandidates.append(candidate)
         }
     }
 
