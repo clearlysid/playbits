@@ -17,10 +17,23 @@ final class PlayStationSession: StreamSession {
     var onStateChange: ((StreamConnectionState) -> Void)?
     var onStatsUpdate: ((StreamStats) -> Void)?
     var onRumble: ((RumbleEvent) -> Void)?
+    var onTriggerEffects: ((TriggerEffectCommand) -> Void)?
+    var onLEDColor: ((ControllerLEDColor) -> Void)?
+    var onHapticAudio: ((HapticAudioFrame) -> Void)?
 
     private var chiakiLog = ChiakiLog()
     private var chiakiSession = ChiakiSession()
     private var opusDecoder = ChiakiOpusDecoder()
+    private var controllerState = ChiakiControllerState()
+    private var primaryTouchId: Int8 = -1
+    private var secondaryTouchId: Int8 = -1
+    private var hapticsSampleRate: Double = 3000.0
+    private var hapticsChannels: Int = 2
+    private var hapticIntensityScale: Float = 1.0
+    private var triggerIntensityScale: Float = 1.0
+    private var didLogFirstHapticsFrame = false
+    private var didLogNonZeroHapticsFrame = false
+    private var didLogFirstRumbleEvent = false
 
     // Lifecycle & C-resource ownership (all guarded by lifecycleLock)
     private let lifecycleLock = NSLock()
@@ -99,6 +112,16 @@ final class PlayStationSession: StreamSession {
 
         didLogFirstFrame = false
         sessionStartTime = CACurrentMediaTime()
+        chiaki_controller_state_set_idle(&controllerState)
+        primaryTouchId = -1
+        secondaryTouchId = -1
+        hapticsSampleRate = 3000.0
+        hapticsChannels = 2
+        hapticIntensityScale = 1.0
+        triggerIntensityScale = 1.0
+        didLogFirstHapticsFrame = false
+        didLogNonZeroHapticsFrame = false
+        didLogFirstRumbleEvent = false
 
         logLock.lock()
         lastChiakiError = nil
@@ -454,6 +477,57 @@ final class PlayStationSession: StreamSession {
         chiaki_opus_decoder_get_sink(&opusDecoder, &audioSink)
         chiaki_session_set_audio_sink(&chiakiSession, &audioSink)
 
+        if registration.isPS5 {
+            var hapticsSink = ChiakiAudioSink()
+            hapticsSink.user = selfPtr
+            hapticsSink.header_cb = { header, user in
+                guard let header, let user else { return }
+                let session = Unmanaged<PlayStationSession>.fromOpaque(user).takeUnretainedValue()
+                let rate = Double(header.pointee.rate)
+                let channels = Int(header.pointee.channels)
+                if rate > 0 { session.hapticsSampleRate = rate }
+                if channels > 0 { session.hapticsChannels = channels }
+                session.recordInternalLog("DualSense haptics stream: \(Int(session.hapticsSampleRate))Hz \(session.hapticsChannels)ch")
+            }
+            hapticsSink.frame_cb = { buf, bufSize, user in
+                guard let buf, bufSize >= 2, let user else { return }
+                let session = Unmanaged<PlayStationSession>.fromOpaque(user).takeUnretainedValue()
+                let scale = session.hapticIntensityScale
+                guard scale > 0.001 else { return }
+                let sampleCount = bufSize / MemoryLayout<Int16>.size
+                var samples = [Int16](repeating: 0, count: sampleCount)
+                samples.withUnsafeMutableBytes { dst in
+                    if let base = dst.baseAddress {
+                        memcpy(base, buf, sampleCount * MemoryLayout<Int16>.size)
+                    }
+                }
+                if !session.didLogFirstHapticsFrame {
+                    session.didLogFirstHapticsFrame = true
+                    session.recordInternalLog("First DualSense haptics PCM frame: \(bufSize) bytes (\(sampleCount) samples) @ \(Int(session.hapticsSampleRate))Hz")
+                }
+                if !session.didLogNonZeroHapticsFrame {
+                    var peak: Int32 = 0
+                    for s in samples {
+                        let a = abs(Int32(s))
+                        if a > peak { peak = a }
+                    }
+                    if peak > 0 {
+                        session.didLogNonZeroHapticsFrame = true
+                        let preview = samples.prefix(8).map { String($0) }.joined(separator: ",")
+                        session.recordInternalLog("First non-zero haptics PCM: peak=\(peak) samples=[\(preview)] scale=\(scale)")
+                    }
+                }
+                let frame = HapticAudioFrame(
+                    samples: samples,
+                    sampleRate: session.hapticsSampleRate,
+                    channels: session.hapticsChannels,
+                    intensityScale: scale
+                )
+                session.onHapticAudio?(frame)
+            }
+            chiaki_session_set_haptics_sink(&chiakiSession, &hapticsSink)
+        }
+
         guard !isSessionStopped() else { return }
 
         let startErr = chiaki_session_start(&chiakiSession)
@@ -699,9 +773,6 @@ final class PlayStationSession: StreamSession {
         lifecycleLock.unlock()
         guard active else { return }
 
-        var cs = ChiakiControllerState()
-        chiaki_controller_state_set_idle(&cs)
-
         var buttons: UInt32 = 0
         if state.a { buttons |= CHIAKI_CONTROLLER_BUTTON_CROSS.rawValue }
         if state.b { buttons |= CHIAKI_CONTROLLER_BUTTON_MOON.rawValue }
@@ -716,18 +787,56 @@ final class PlayStationSession: StreamSession {
         if state.leftThumb { buttons |= CHIAKI_CONTROLLER_BUTTON_L3.rawValue }
         if state.rightThumb { buttons |= CHIAKI_CONTROLLER_BUTTON_R3.rawValue }
         if state.menu { buttons |= CHIAKI_CONTROLLER_BUTTON_OPTIONS.rawValue }
-        if state.view { buttons |= CHIAKI_CONTROLLER_BUTTON_TOUCHPAD.rawValue }
+        if state.hasDedicatedTouchpad {
+            if state.touchpadButton { buttons |= CHIAKI_CONTROLLER_BUTTON_TOUCHPAD.rawValue }
+            if state.view { buttons |= CHIAKI_CONTROLLER_BUTTON_SHARE.rawValue }
+        } else {
+            if state.view { buttons |= CHIAKI_CONTROLLER_BUTTON_TOUCHPAD.rawValue }
+        }
         if state.nexus { buttons |= CHIAKI_CONTROLLER_BUTTON_PS.rawValue }
 
-        cs.buttons = buttons
-        cs.l2_state = UInt8(max(0, min(255, state.leftTrigger * 255.0)))
-        cs.r2_state = UInt8(max(0, min(255, state.rightTrigger * 255.0)))
-        cs.left_x = Int16(max(-32767, min(32767, state.leftStickX * 32767.0)))
-        cs.left_y = Int16(max(-32767, min(32767, state.leftStickY * 32767.0)))
-        cs.right_x = Int16(max(-32767, min(32767, state.rightStickX * 32767.0)))
-        cs.right_y = Int16(max(-32767, min(32767, state.rightStickY * 32767.0)))
+        controllerState.buttons = buttons
+        controllerState.l2_state = UInt8(max(0, min(255, state.leftTrigger * 255.0)))
+        controllerState.r2_state = UInt8(max(0, min(255, state.rightTrigger * 255.0)))
+        controllerState.left_x = Int16(max(-32767, min(32767, state.leftStickX * 32767.0)))
+        controllerState.left_y = Int16(max(-32767, min(32767, state.leftStickY * 32767.0)))
+        controllerState.right_x = Int16(max(-32767, min(32767, state.rightStickX * 32767.0)))
+        controllerState.right_y = Int16(max(-32767, min(32767, state.rightStickY * 32767.0)))
 
-        chiaki_session_set_controller_state(&chiakiSession, &cs)
+        // Multi-touch DualSense / DualShock touchpad coordinates (0..1920 x 0..942)
+        updateTouchSlot(touch: state.touchPrimary, touchId: &primaryTouchId)
+        updateTouchSlot(touch: state.touchSecondary, touchId: &secondaryTouchId)
+
+        // Motion sensors (gyro, accelerometer, orientation)
+        if state.motion.valid {
+            controllerState.gyro_x = state.motion.gyroX
+            controllerState.gyro_y = state.motion.gyroY
+            controllerState.gyro_z = state.motion.gyroZ
+            controllerState.accel_x = state.motion.accelX
+            controllerState.accel_y = state.motion.accelY
+            controllerState.accel_z = state.motion.accelZ
+            controllerState.orient_x = state.motion.orientX
+            controllerState.orient_y = state.motion.orientY
+            controllerState.orient_z = state.motion.orientZ
+            controllerState.orient_w = state.motion.orientW
+        }
+
+        chiaki_session_set_controller_state(&chiakiSession, &controllerState)
+    }
+
+    private func updateTouchSlot(touch: TouchPoint, touchId: inout Int8) {
+        if touch.active {
+            let x = UInt16(max(0, min(1920, ((touch.x + 1.0) * 0.5) * 1920.0)))
+            let y = UInt16(max(0, min(942, ((1.0 - touch.y) * 0.5) * 942.0)))
+            if touchId < 0 {
+                touchId = chiaki_controller_state_start_touch(&controllerState, x, y)
+            } else {
+                chiaki_controller_state_set_touch_pos(&controllerState, UInt8(touchId), x, y)
+            }
+        } else if touchId >= 0 {
+            chiaki_controller_state_stop_touch(&controllerState, UInt8(touchId))
+            touchId = -1
+        }
     }
 
     func submitLoginPIN(_ pin: String) {
@@ -764,9 +873,14 @@ final class PlayStationSession: StreamSession {
             registration.morningBase64 = morningData.base64EncodedString()
             store.upsert(registration)
         case CHIAKI_EVENT_RUMBLE:
+            if !didLogFirstRumbleEvent {
+                didLogFirstRumbleEvent = true
+                recordInternalLog("First rumble event: L=\(event.rumble.left) R=\(event.rumble.right)")
+            }
+            let scale = hapticIntensityScale
             let rumble = RumbleEvent(
-                leftMotor: Float(event.rumble.left) / 255.0,
-                rightMotor: Float(event.rumble.right) / 255.0,
+                leftMotor: (Float(event.rumble.left) / 255.0) * scale,
+                rightMotor: (Float(event.rumble.right) / 255.0) * scale,
                 leftTrigger: 0,
                 rightTrigger: 0,
                 durationMs: 120
@@ -774,6 +888,39 @@ final class PlayStationSession: StreamSession {
             DispatchQueue.main.async { [weak self] in
                 self?.onRumble?(rumble)
             }
+        case CHIAKI_EVENT_TRIGGER_EFFECTS:
+            var te = event.trigger_effects
+            let leftParams = withUnsafeBytes(of: &te.left) { Array($0) }
+            let rightParams = withUnsafeBytes(of: &te.right) { Array($0) }
+            let command = TriggerEffectCommand(
+                typeLeft: te.type_left,
+                typeRight: te.type_right,
+                leftParams: leftParams,
+                rightParams: rightParams,
+                intensityScale: triggerIntensityScale
+            )
+            DispatchQueue.main.async { [weak self] in
+                self?.onTriggerEffects?(command)
+            }
+        case CHIAKI_EVENT_LED_COLOR:
+            var led = event.led_state
+            let rgb = withUnsafeBytes(of: &led) { Array($0) }
+            if rgb.count >= 3 {
+                let color = ControllerLEDColor(
+                    red: Float(rgb[0]) / 255.0,
+                    green: Float(rgb[1]) / 255.0,
+                    blue: Float(rgb[2]) / 255.0
+                )
+                DispatchQueue.main.async { [weak self] in
+                    self?.onLEDColor?(color)
+                }
+            }
+        case CHIAKI_EVENT_HAPTIC_INTENSITY:
+            hapticIntensityScale = Self.intensityScale(for: event.intensity)
+            recordInternalLog("DualSense haptic intensity scale: \(hapticIntensityScale)")
+        case CHIAKI_EVENT_TRIGGER_INTENSITY:
+            triggerIntensityScale = Self.intensityScale(for: event.intensity)
+            recordInternalLog("DualSense trigger intensity scale: \(triggerIntensityScale)")
         case CHIAKI_EVENT_LOGIN_PIN_REQUEST:
             emitState(.needsLoginPIN(pinIncorrect: event.login_pin_request.pin_incorrect))
         case CHIAKI_EVENT_QUIT:
@@ -996,5 +1143,15 @@ final class PlayStationSession: StreamSession {
         }
         let parsed = parseHexBytes(trimmed)
         return parsed.isEmpty ? Data(trimmed.utf8) : parsed
+    }
+
+    private static func intensityScale(for intensity: ChiakiDualSenseEffectIntensity) -> Float {
+        switch intensity {
+        case Off: return 0.0
+        case Weak: return 0.4
+        case Medium: return 0.7
+        case Strong: return 1.0
+        default: return 1.0
+        }
     }
 }

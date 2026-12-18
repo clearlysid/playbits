@@ -100,10 +100,40 @@ public struct StreamConsole: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
+public struct TouchPoint: Equatable, Sendable {
+    public var active: Bool = false
+    public var x: Float = 0 // -1 (left) ... +1 (right)
+    public var y: Float = 0 // -1 (bottom) ... +1 (top)
+
+    public init(active: Bool = false, x: Float = 0, y: Float = 0) {
+        self.active = active
+        self.x = x
+        self.y = y
+    }
+}
+
+public struct MotionState: Equatable, Sendable {
+    public var valid: Bool = false
+    public var gyroX: Float = 0
+    public var gyroY: Float = 0
+    public var gyroZ: Float = 0
+    public var accelX: Float = 0
+    public var accelY: Float = 0
+    public var accelZ: Float = 0
+    public var orientX: Float = 0
+    public var orientY: Float = 0
+    public var orientZ: Float = 0
+    public var orientW: Float = 1
+
+    public init() {}
+}
+
 public struct GamepadState: Equatable, Sendable {
     public var nexus: Bool = false
     public var menu: Bool = false
     public var view: Bool = false
+    public var touchpadButton: Bool = false
+    public var hasDedicatedTouchpad: Bool = false
     public var a: Bool = false
     public var b: Bool = false
     public var x: Bool = false
@@ -124,6 +154,10 @@ public struct GamepadState: Equatable, Sendable {
     public var leftTrigger: Float = 0   // 0 ... 1
     public var rightTrigger: Float = 0  // 0 ... 1
 
+    public var touchPrimary: TouchPoint = TouchPoint()
+    public var touchSecondary: TouchPoint = TouchPoint()
+    public var motion: MotionState = MotionState()
+
     public init() {}
 
     public static let neutral = GamepadState()
@@ -135,6 +169,54 @@ public struct RumbleEvent: Sendable {
     public let leftTrigger: Float
     public let rightTrigger: Float
     public let durationMs: UInt16
+}
+
+public struct TriggerEffectCommand: Equatable, Sendable {
+    public let typeLeft: UInt8
+    public let typeRight: UInt8
+    public let leftParams: [UInt8]
+    public let rightParams: [UInt8]
+    public let intensityScale: Float
+
+    public init(
+        typeLeft: UInt8,
+        typeRight: UInt8,
+        leftParams: [UInt8],
+        rightParams: [UInt8],
+        intensityScale: Float = 1.0
+    ) {
+        self.typeLeft = typeLeft
+        self.typeRight = typeRight
+        self.leftParams = leftParams
+        self.rightParams = rightParams
+        self.intensityScale = intensityScale
+    }
+}
+
+public struct ControllerLEDColor: Equatable, Sendable {
+    public let red: Float
+    public let green: Float
+    public let blue: Float
+
+    public init(red: Float, green: Float, blue: Float) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+    }
+}
+
+public struct HapticAudioFrame: Sendable {
+    public let samples: [Int16]
+    public let sampleRate: Double
+    public let channels: Int
+    public let intensityScale: Float
+
+    public init(samples: [Int16], sampleRate: Double, channels: Int, intensityScale: Float = 1.0) {
+        self.samples = samples
+        self.sampleRate = sampleRate
+        self.channels = channels
+        self.intensityScale = intensityScale
+    }
 }
 
 public struct StreamStats: Equatable, Sendable {
@@ -172,6 +254,9 @@ public protocol StreamSession: AnyObject {
     var onStateChange: ((StreamConnectionState) -> Void)? { get set }
     var onStatsUpdate: ((StreamStats) -> Void)? { get set }
     var onRumble: ((RumbleEvent) -> Void)? { get set }
+    var onTriggerEffects: ((TriggerEffectCommand) -> Void)? { get set }
+    var onLEDColor: ((ControllerLEDColor) -> Void)? { get set }
+    var onHapticAudio: ((HapticAudioFrame) -> Void)? { get set }
 
     func start()
     func stop()

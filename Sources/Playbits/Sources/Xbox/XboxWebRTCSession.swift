@@ -15,6 +15,9 @@ final class XboxWebRTCSession: NSObject, StreamSession {
     var onStateChange: ((StreamConnectionState) -> Void)?
     var onStatsUpdate: ((StreamStats) -> Void)?
     var onRumble: ((RumbleEvent) -> Void)?
+    var onTriggerEffects: ((TriggerEffectCommand) -> Void)?
+    var onLEDColor: ((ControllerLEDColor) -> Void)?
+    var onHapticAudio: ((HapticAudioFrame) -> Void)?
 
     private let serverId: String
     private let signaling: XboxSignalingClient

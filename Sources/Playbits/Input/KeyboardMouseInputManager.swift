@@ -320,6 +320,8 @@ extension GamepadState {
         s.nexus = a.nexus || b.nexus
         s.menu = a.menu || b.menu
         s.view = a.view || b.view
+        s.touchpadButton = a.touchpadButton || b.touchpadButton
+        s.hasDedicatedTouchpad = a.hasDedicatedTouchpad || b.hasDedicatedTouchpad
         s.a = a.a || b.a
         s.b = a.b || b.b
         s.x = a.x || b.x
@@ -339,6 +341,9 @@ extension GamepadState {
         s.rightStickY = abs(a.rightStickY) >= abs(b.rightStickY) ? a.rightStickY : b.rightStickY
         s.leftTrigger = max(a.leftTrigger, b.leftTrigger)
         s.rightTrigger = max(a.rightTrigger, b.rightTrigger)
+        s.touchPrimary = a.touchPrimary.active ? a.touchPrimary : b.touchPrimary
+        s.touchSecondary = a.touchSecondary.active ? a.touchSecondary : b.touchSecondary
+        s.motion = a.motion.valid ? a.motion : b.motion
         return s
     }
 }
