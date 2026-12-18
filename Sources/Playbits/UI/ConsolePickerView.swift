@@ -80,7 +80,11 @@ struct ConsolePickerView: View {
             VStack(spacing: 0) {
                 headerBar
                     .padding(.horizontal, 44)
+                    #if os(macOS)
+                    .padding(.top, 16)
+                    #else
                     .padding(.top, 30)
+                    #endif
                     .opacity((homeHeaderVisible && !isConnecting) ? 1 : 0)
                     .offset(y: isConnecting ? -18 : (homeHeaderVisible ? 0 : -14))
                     .allowsHitTesting(homeHeaderVisible && !isConnecting)
@@ -397,6 +401,7 @@ struct ConsolePickerView: View {
                                     showHoldHint: !isConnecting && (holdHintConsoleId == console.id || cardHoldProgress > 0)
                                 )
                             }
+                            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                             .id(index)
                             .transition(
                                 .asymmetric(
@@ -404,22 +409,38 @@ struct ConsolePickerView: View {
                                     removal: .opacity.combined(with: .offset(y: -36))
                                 )
                             )
-                            .simultaneousGesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { _ in
-                                        guard !isConnecting, console.isInGame else { return }
-                                        startHoldToConnect(for: console, index: index)
+                            .onTapGesture {
+                                guard !isConnecting else { return }
+                                appState.selectedIndex = index
+                                if console.isInGame {
+                                    // Show "Hold to connect" hint when an in-game card is clicked briefly
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        holdHintConsoleId = console.id
                                     }
-                                    .onEnded { _ in
-                                        guard !isConnecting, console.isInGame else { return }
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                                        if holdHintConsoleId == console.id {
+                                            withAnimation(.easeOut(duration: 0.3)) {
+                                                holdHintConsoleId = nil
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    appState.connect(to: console)
+                                }
+                            }
+                            .onLongPressGesture(
+                                minimumDuration: holdDuration,
+                                maximumDistance: 20,
+                                pressing: { pressing in
+                                    guard !isConnecting, console.isInGame else { return }
+                                    if pressing {
+                                        startHoldToConnect(for: console, index: index)
+                                    } else {
                                         cancelHoldToConnect(showHintIfAborted: true)
                                     }
+                                },
+                                perform: {}
                             )
-                            .onTapGesture {
-                                guard !isConnecting, !console.isInGame else { return }
-                                appState.selectedIndex = index
-                                appState.connect(to: console)
-                            }
                         }
                     }
 
