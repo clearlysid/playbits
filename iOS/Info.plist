@@ -33,6 +33,8 @@
     <false/>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>Playbits does not capture camera video, but includes WebRTC for low-latency game streaming.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Playbits uses your local network to discover and stream from PlayStation and Xbox consoles.</string>
     <key>NSMicrophoneUsageDescription</key>
