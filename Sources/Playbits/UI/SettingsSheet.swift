@@ -129,15 +129,41 @@ struct SettingsSheet: View {
     private var featuresSection: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                toggleRow(
-                    title: "MetalFX Spatial Upscaling",
-                    subtitle: "Hardware-accelerated upscaling from 1080p stream to native Retina display",
-                    isOn: $appState.filterSettings.useMetalFX
-                )
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Stream Upscaling")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("Upscale 720p/1080p stream to native Retina resolution with 16-bit float precision")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 6) {
+                        ForEach(UpscalerMode.availableModes) { mode in
+                            let isSelected = appState.filterSettings.upscaler == mode
+                            Button {
+                                appState.filterSettings.upscaler = mode
+                            } label: {
+                                Text(mode.rawValue)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                                    .foregroundStyle(isSelected ? .white : .secondary)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill(isSelected ? Color.white.opacity(0.20) : Color.white.opacity(0.05))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.06)))
 
                 toggleRow(
                     title: "2× Frame Generation",
-                    subtitle: "Optical-flow motion interpolation for smoother 120Hz playback",
+                    subtitle: "Display-link paced low-latency ML / optical-flow interpolation for 120Hz playback",
                     badge: "Experimental",
                     isOn: $appState.filterSettings.frameGen
                 )
@@ -209,7 +235,7 @@ struct SettingsSheet: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 infoRow(label: "Backends", value: "Xbox Remote Play, PlayStation Remote Play, GeForce NOW")
-                infoRow(label: "Video Pipeline", value: "Zero-copy VideoToolbox → MetalFX → CAS")
+                infoRow(label: "Video Pipeline", value: "Zero-copy VideoToolbox → Neural SR / FSR 1.0 / MetalFX → 16-bit RCAS")
                 infoRow(label: "NAT Traversal", value: "Direct UDP RUDP + Cloudflare Realtime TURN fallback")
             }
             .padding(14)

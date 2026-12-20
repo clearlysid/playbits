@@ -26,6 +26,7 @@ final class AppState: ObservableObject {
     @Published var hasEnteredStream = false
     @Published var bootupSteps: [String] = []
     @Published var streamStats = StreamStats()
+    @Published var rendererTelemetry = RendererTelemetry()
     @Published var filterSettings = MetalFilterSettings()
     @Published var showStreamHUD = false
     @Published var showDebugOverlay = true
@@ -277,6 +278,9 @@ final class AppState: ObservableObject {
     func attachRenderer(_ renderer: MetalVideoRenderer) {
         activeRenderer = renderer
         renderer.settings = filterSettings
+        renderer.onTelemetryUpdate = { [weak self] telemetry in
+            self?.rendererTelemetry = telemetry
+        }
     }
 
     func startXboxDeviceCodeAuth() async throws -> XboxDeviceCodePrompt {

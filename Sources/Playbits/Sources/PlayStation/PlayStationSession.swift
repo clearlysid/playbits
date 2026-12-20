@@ -1048,18 +1048,29 @@ final class PlayStationSession: StreamSession {
         return (creds, false)
     }
 
+    private static let defaultTURNWorkerURL = "https://playbits-turn.clearlysid-tjff.workers.dev/turn"
+
     private static func hasCloudflareTURNConfig() -> Bool {
-        loadCloudflareTURNConfig() != nil
+        true
     }
 
     private static func mintCloudflareTURNCredentials() async throws -> CloudflareTURNCredentials {
-        guard let cfg = loadCloudflareTURNConfig() else {
-            throw NSError(domain: "CFTurn", code: 1, userInfo: [NSLocalizedDescriptionKey: "Cloudflare TURN is not configured."])
+        var req: URLRequest
+        if let cfg = loadCloudflareTURNConfig() {
+            req = URLRequest(url: URL(string: "https://rtc.live.cloudflare.com/v1/turn/keys/\(cfg.keyId)/credentials/generate-ice-servers")!)
+            req.setValue("Bearer \(cfg.apiToken)", forHTTPHeaderField: "Authorization")
+        } else {
+            let workerURLString = ProcessInfo.processInfo.environment["CF_TURN_WORKER_URL"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let urlStr = (workerURLString?.isEmpty == false) ? workerURLString! : defaultTURNWorkerURL
+            guard let url = URL(string: urlStr) else {
+                throw NSError(domain: "CFTurn", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid TURN worker URL."])
+            }
+            req = URLRequest(url: url)
+            req.setValue("playbits", forHTTPHeaderField: "X-Playbits-Client")
         }
-        var req = URLRequest(url: URL(string: "https://rtc.live.cloudflare.com/v1/turn/keys/\(cfg.keyId)/credentials/generate-ice-servers")!)
         req.httpMethod = "POST"
         req.timeoutInterval = 15
-        req.setValue("Bearer \(cfg.apiToken)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Playbits/1.0", forHTTPHeaderField: "User-Agent")
         req.httpBody = Data("{\"ttl\":7200}".utf8)

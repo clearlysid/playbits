@@ -23,15 +23,19 @@ struct MetalStreamView: NSViewRepresentable {
 
     func updateNSView(_ nsView: MTKView, context: Context) {
         context.coordinator.renderer?.settings = filterSettings
-        let scale = nsView.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let screen = nsView.window?.screen ?? NSScreen.main
+        if let maxFPS = screen?.maximumFramesPerSecond, maxFPS > 0 {
+            context.coordinator.renderer?.updateDisplayRefreshRate(maxFPS)
+        }
+        let scale = nsView.window?.backingScaleFactor ?? screen?.backingScaleFactor ?? 2.0
         let expected = CGSize(
             width: max(1, nsView.bounds.width * scale),
             height: max(1, nsView.bounds.height * scale)
         )
         if nsView.drawableSize != expected {
             nsView.drawableSize = expected
+            context.coordinator.renderer?.requestRedraw()
         }
-        nsView.draw()
     }
 
     func makeCoordinator() -> Coordinator {
@@ -67,15 +71,19 @@ struct MetalStreamView: UIViewRepresentable {
 
     func updateUIView(_ uiView: MTKView, context: Context) {
         context.coordinator.renderer?.settings = filterSettings
-        let scale = uiView.window?.screen.nativeScale ?? UIScreen.main.nativeScale
+        let screen = uiView.window?.screen ?? UIScreen.main
+        if screen.maximumFramesPerSecond > 0 {
+            context.coordinator.renderer?.updateDisplayRefreshRate(screen.maximumFramesPerSecond)
+        }
+        let scale = screen.nativeScale
         let expected = CGSize(
             width: max(1, uiView.bounds.width * scale),
             height: max(1, uiView.bounds.height * scale)
         )
         if uiView.drawableSize != expected {
             uiView.drawableSize = expected
+            context.coordinator.renderer?.requestRedraw()
         }
-        uiView.draw()
     }
 
     func makeCoordinator() -> Coordinator {
