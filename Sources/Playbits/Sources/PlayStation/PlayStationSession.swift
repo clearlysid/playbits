@@ -45,6 +45,9 @@ final class PlayStationSession: StreamSession {
     private var opusInitialized = false
     private var isStopped = false
     private var hasEnteredConnected = false
+    private var activeSessionUsedTURN = false
+    private var activeSessionDuidHex: String? = nil
+    private var didRetryDataHolepunchWithTURN = false
 
     private var resolvedHost = ""
     private var sessionStartTime = CACurrentMediaTime()
@@ -108,6 +111,9 @@ final class PlayStationSession: StreamSession {
         lifecycleLock.lock()
         isStopped = false
         hasEnteredConnected = false
+        activeSessionUsedTURN = false
+        activeSessionDuidHex = nil
+        didRetryDataHolepunchWithTURN = false
         lifecycleLock.unlock()
 
         didLogFirstFrame = false
@@ -302,6 +308,10 @@ final class PlayStationSession: StreamSession {
                     }
                     rudpSock = sock
                     punchedOK = true
+                    lifecycleLock.lock()
+                    activeSessionUsedTURN = useTURNRelay
+                    activeSessionDuidHex = duidHex
+                    lifecycleLock.unlock()
                     Self.setPrefersTURN(useTURNRelay, for: duidHex)
 
                 case .retryableWakeTimeout(let hp, let detail):
@@ -937,7 +947,41 @@ final class PlayStationSession: StreamSession {
                 } else if let errLine = currentLastChiakiError(), !errLine.isEmpty {
                     text += " — \(errLine)"
                 }
-                emitState(.failed(text))
+
+                // Phase 2 (DATA) holepunch fallback: CTRL can succeed over direct P2P on symmetric
+                // NAT / CGNAT (e.g. Airtel, Jio) while the second UDP DATA socket gets blocked.
+                // Automatically tear down the direct session and retry over Cloudflare TURN relay.
+                let isDataHolepunchError =
+                    text.localizedCaseInsensitiveContains("punch hole") ||
+                    text.localizedCaseInsensitiveContains("data connection")
+
+                lifecycleLock.lock()
+                let canRetryWithTURN = isDataHolepunchError &&
+                    !isStopped &&
+                    !hasEnteredConnected &&
+                    !activeSessionUsedTURN &&
+                    !didRetryDataHolepunchWithTURN &&
+                    activeSessionDuidHex != nil &&
+                    Self.hasCloudflareTURNConfig()
+                let duidForTURN = activeSessionDuidHex
+                let usedTURN = activeSessionUsedTURN
+                if canRetryWithTURN {
+                    didRetryDataHolepunchWithTURN = true
+                }
+                lifecycleLock.unlock()
+
+                if canRetryWithTURN, let duidHex = duidForTURN {
+                    Self.setPrefersTURN(true, for: duidHex)
+                    recordInternalLog("Direct DATA holepunch blocked (\(text)); retrying via Cloudflare TURN relay")
+                    emitState(.connecting("Direct data NAT blocked — switching to relay…"))
+                    retrySessionWithTURN()
+                } else {
+                    if usedTURN && !hasEnteredConnected, let duidHex = duidForTURN {
+                        Self.setPrefersTURN(false, for: duidHex)
+                        Self.invalidateCachedTURNCredentials()
+                    }
+                    emitState(.failed(text))
+                }
             } else if !isSessionStopped() {
                 emitState(.failed("Console closed the connection before stream started."))
             } else {
@@ -945,6 +989,49 @@ final class PlayStationSession: StreamSession {
             }
         default:
             break
+        }
+    }
+
+    /// Tears down the failed direct P2P libchiaki session off the callback thread, then restarts
+    /// `connectSequence()` (which now sees sticky `prefersTURN == true` and uses Cloudflare TURN).
+    private func retrySessionWithTURN() {
+        statsTask?.cancel()
+        audioPlayer.stop()
+        decoder.invalidate()
+
+        teardownQueue.async { [weak self] in
+            guard let self else { return }
+            self.holepunchGroup.wait()
+
+            self.lifecycleLock.lock()
+            let stopped = self.isStopped
+            let needSessionFini = self.sessionInitialized
+            let needOpusFini = self.opusInitialized
+            let unownedHP = (!self.holepunchOwnedBySession) ? self.holepunchSession : nil
+            self.sessionInitialized = false
+            self.opusInitialized = false
+            self.holepunchSession = nil
+            self.holepunchOwnedBySession = false
+            self.lifecycleLock.unlock()
+
+            if needSessionFini {
+                chiaki_session_stop(&self.chiakiSession)
+                chiaki_session_join(&self.chiakiSession)
+                chiaki_session_fini(&self.chiakiSession)
+            }
+            if needOpusFini {
+                chiaki_opus_decoder_fini(&self.opusDecoder)
+            }
+            if let unownedHP {
+                chiaki_holepunch_session_fini(unownedHP)
+            }
+
+            guard !stopped, !self.isSessionStopped() else { return }
+            self.clearLastChiakiError()
+            self.connectTask = Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                await self.connectSequence()
+            }
         }
     }
 
